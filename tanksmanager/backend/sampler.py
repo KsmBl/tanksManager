@@ -19,6 +19,31 @@ from .gpu import GpuSampler
 
 NPROC = psutil.cpu_count(logical=True) or 1
 NPROC_PHYS = psutil.cpu_count(logical=False) or NPROC
+
+
+def _cpu_list(text: str) -> frozenset[int]:
+    """Parse a kernel CPU list such as "0-3,8,10-11"."""
+    cpus = set()
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return frozenset(cpus)
+
+
+def _efficiency_cores() -> frozenset[int]:
+    """The E-cores of a hybrid Intel CPU, which the kernel lists under its
+    own `cpu_atom` PMU. Empty on everything else."""
+    try:
+        with open("/sys/devices/cpu_atom/cpus") as f:
+            return _cpu_list(f.read())
+    except (OSError, ValueError):
+        return frozenset()
+
+
+ECORES = _efficiency_cores()
+
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 _DEAD = (psutil.NoSuchProcess, psutil.ZombieProcess, ProcessLookupError, FileNotFoundError)

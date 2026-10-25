@@ -112,3 +112,69 @@ def test_idle_processes_are_left_out_of_the_map():
     sampler._update_proc_busy({42: {"gfx": 1_000}}, 1.0)
 
     assert sampler.proc_busy == {}
+
+
+PCI_IDS = """\
+# comment at the top
+10de  NVIDIA Corporation
+\t1234  Some Other Card
+# a comment in the middle of a vendor's devices
+\t27bb  AD104GLM [RTX 3500 Ada Generation Laptop GPU]
+\t\t1028 0c4a  Subsystem line
+10df  Emulex Corporation
+\t27bb  Not the NVIDIA one
+"""
+
+
+def test_pci_name_reads_the_id_database(tmp_path):
+    ids = tmp_path / "pci.ids"
+    ids.write_text(PCI_IDS)
+    paths = (str(tmp_path / "missing"), str(ids))
+    assert (gpu._pci_name("0x10de", "0x27bb", paths)
+            == "NVIDIA AD104GLM [RTX 3500 Ada Generation Laptop GPU]")
+    assert gpu._pci_name("0x10de", "0xffff", paths) == ""
+    assert gpu._pci_name("0xabcd", "0x27bb", paths) == ""
+
+
+# -- engine capacity, memory units, nvidia-smi ------------------------------
+
+I915 = """\
+drm-driver:\ti915
+drm-pdev:\t0000:00:02.0
+drm-client-id:\t{client}
+drm-total-system0:\t13752 KiB
+drm-resident-system0:\t0
+drm-engine-render:\t100 ns
+drm-engine-video:\t{video} ns
+drm-engine-capacity-video:\t2
+"""
+
+
+def test_capacity_is_not_an_engine_and_memory_has_units(fake_tree):
+    fake_tree.write("proc/100/fdinfo/3", I915.format(client=1, video=0))
+    per_dev, per_pid = gpu.scan_fdinfo(fake_tree.path("proc"))
+    bucket = per_dev["0000:00:02.0"]
+    assert "capacity-video" not in bucket["engines"]
+    assert bucket["capacity"] == {"video": 2}
+    assert bucket["mem"] == 13752 * 1024
+    assert "capacity-video" not in per_pid[100]
+
+
+NVIDIA_SMI = """\
+00000000:01:00.0, 37, 11595, 12282, 2100, 51, 4, 12, [N/A], 0
+"""
+
+
+def test_nvidia_smi_rows_are_keyed_by_the_sysfs_address():
+    stats = gpu.parse_nvidia_smi(NVIDIA_SMI)
+    card = stats["0000:01:00.0"]
+    assert card["busy"] == 37.0
+    assert card["mem_used"] == 11595 << 20
+    assert card["engines"] == {"3D / Compute": 37.0, "Video Encode": 4.0,
+                               "Video Decode": 12.0, "Optical Flow": 0.0}
+
+
+def test_engines_are_laid_out_in_a_stable_order():
+    names = ["Video Enhance", "Copy", "Zebra", "3D", "Video Encode/Decode"]
+    assert sorted(names, key=gpu.engine_sort_key) == [
+        "3D", "Copy", "Video Encode/Decode", "Video Enhance", "Zebra"]

@@ -48,7 +48,7 @@ class PerformanceTab(Gtk.Box):
         self.list = Gtk.ListBox()
         self.list.set_selection_mode(Gtk.SelectionMode.BROWSE)
         self.list.connect("row-selected", self._on_row_selected)
-        sidebar = Gtk.ScrolledWindow()
+        self.sidebar = sidebar = Gtk.ScrolledWindow()
         sidebar.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sidebar.set_shadow_type(Gtk.ShadowType.IN)
         sidebar.add(self.list)

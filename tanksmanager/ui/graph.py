@@ -14,6 +14,10 @@ thing -
 with the meters drawn as 2px segments separated by a 1px gap, every segment
 painted (dark green when unlit), and the reading printed in green inside the
 plate underneath the bar.
+
+E-cores are the one addition XP never had to think about: their user time
+is drawn in blue rather than green, so a hybrid CPU's two kinds of core can
+be told apart at a glance.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ XP_DARK = (0.0, 0.25, 0.0)          # #004000
 XP_GREEN = (0.0, 1.0, 0.0)          # #00FF00
 XP_RED = (1.0, 0.0, 0.0)            # #FF0000
 XP_YELLOW = (1.0, 1.0, 0.0)         # #FFFF00
+XP_BLUE = (0.2, 0.6, 1.0)           # #3399FF, E-core user time
 CHAR = (0.34, 0.11, 0.03)           # burnt ends of a trace cut by Tank Mode
 
 SEGMENT = 2                          # lit bar height, in pixels
@@ -531,9 +536,10 @@ class Meter(Gtk.DrawingArea):
     """
 
     def __init__(self, classic=False, width=44, height=68, caption="",
-                 show_caption=True):
+                 show_caption=True, classic_user=XP_GREEN):
         super().__init__()
         self.classic = classic
+        self.classic_user = classic_user
         self.show_caption = show_caption
         self._value = 0.0
         self._kernel = 0.0
@@ -573,7 +579,7 @@ class Meter(Gtk.DrawingArea):
         count = max(1, bar_h // step)
         lit = int(round(count * self._value))
         red = int(round(count * self._kernel))
-        user_colour = self._colour(pal, 0)
+        user_colour = self.classic_user if pal.classic else self._colour(pal, 0)
         kernel_colour = XP_RED if pal.classic else self._colour(pal, 2)
 
         for i in range(count):
@@ -589,7 +595,7 @@ class Meter(Gtk.DrawingArea):
 
         if self.show_caption and self._caption:
             _draw_text(cr, w / 2.0, h - 2, self._caption,
-                       pal.text if pal.classic else pal.text, 9.0)
+                       self.classic_user if pal.classic else pal.text, 9.0)
 
         cr.set_source_rgb(*pal.frame)
         cr.set_line_width(1.0)
@@ -605,12 +611,14 @@ class MeterGrid(Gtk.Grid):
     """One segmented meter per logical CPU, the way a multiprocessor XP box
     showed a separate bar for every processor."""
 
-    def __init__(self, count, classic=False, width=44, height=68):
+    def __init__(self, count, classic=False, width=44, height=68,
+                 efficient=frozenset()):
         super().__init__(column_spacing=4, row_spacing=4)
         cols, _rows = grid_shape(count)
         self.meters = []
         for i in range(count):
-            meter = Meter(classic=classic, width=width, height=height)
+            meter = Meter(classic=classic, width=width, height=height,
+                          classic_user=XP_BLUE if i in efficient else XP_GREEN)
             self.attach(meter, i % cols, i // cols, 1, 1)
             self.meters.append(meter)
 
@@ -630,16 +638,19 @@ class CoreGrid(Gtk.Grid):
     """One history graph per logical CPU - View > CPU History > One Graph Per
     CPU in the original."""
 
-    def __init__(self, ncores, classic=False, classic_series=None, stacked=False):
+    def __init__(self, ncores, classic=False, classic_series=None, stacked=False,
+                 efficient=frozenset()):
         super().__init__(column_spacing=4, row_spacing=4,
                          column_homogeneous=True, row_homogeneous=True)
         cols, _rows = grid_shape(ncores)
+        self.efficient = efficient
         self.graphs = []
         for i in range(ncores):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             graph = HistoryGraph(capacity=310, height=52, classic=classic,
                                  grid=(6, 4), series=2 if stacked else 1,
-                                 stacked=stacked, classic_series=classic_series)
+                                 stacked=stacked,
+                                 classic_series=self._series_for(i, classic_series))
             label = Gtk.Label(label=f"CPU {i}", xalign=0.0)
             label.get_style_context().add_class("dim-label")
             label.set_name("core-label")
@@ -658,8 +669,14 @@ class CoreGrid(Gtk.Grid):
                 graph.push(total)
 
     def set_series(self, count, classic_series=None, stacked=None):
-        for graph in self.graphs:
-            graph.set_series(count, classic_series, stacked)
+        for i, graph in enumerate(self.graphs):
+            graph.set_series(count, self._series_for(i, classic_series), stacked)
+
+    def _series_for(self, index, classic_series):
+        """An E-core draws its user time in blue where the rest use green."""
+        if classic_series is None or index not in self.efficient:
+            return classic_series
+        return [XP_BLUE if c == XP_GREEN else c for c in classic_series]
 
     def set_classic(self, classic):
         for graph in self.graphs:

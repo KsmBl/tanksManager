@@ -12,7 +12,10 @@ from gi.repository import Gtk, Pango, GLib  # noqa: E402
 
 from .graph import (HistoryGraph, Meter, MeterGrid, CoreGrid,
                     XP_GREEN, XP_RED, XP_YELLOW)
-from ..backend.sampler import NPROC, NPROC_PHYS
+from ..backend import cpufeatures
+from ..backend.gpu import engine_sort_key
+from ..backend.memmodules import read_memory_hardware
+from ..backend.sampler import ECORES, NPROC, NPROC_PHYS
 from ..backend.units import bytes_h, bits_rate, duration, rate
 
 CPU_SPLIT_COLOURS = [XP_RED, XP_GREEN]
@@ -24,6 +27,7 @@ NET_COLOURS = [XP_GREEN, XP_YELLOW]      # receive, send
 DISK_COLOURS = [XP_GREEN]
 XFER_COLOURS = [XP_GREEN, XP_YELLOW]     # read, write
 GPU_COLOURS = [XP_GREEN]
+GPU_MEM_COLOURS = [XP_YELLOW]
 
 
 def frame(title, child, padding=8):
@@ -159,7 +163,7 @@ class CpuPane(Pane):
         self.cfg = cfg
         classic = bool(cfg["classic_graphs"])
 
-        self.meters = MeterGrid(NPROC, classic=classic)
+        self.meters = MeterGrid(NPROC, classic=classic, efficient=ECORES)
         self.total_label = Gtk.Label(label="Total 0 %", xalign=0.5)
         self.total_label.get_style_context().add_class("dim-label")
         meter_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
@@ -167,7 +171,7 @@ class CpuPane(Pane):
         meter_box.pack_start(self.total_label, False, False, 0)
 
         self.history = HistoryGraph(capacity=520, height=150, classic=classic)
-        self.cores = CoreGrid(NPROC, classic=classic)
+        self.cores = CoreGrid(NPROC, classic=classic, efficient=ECORES)
         self.view = Gtk.Stack()
         self.view.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.view.add_named(self.history, "single")
@@ -186,7 +190,34 @@ class CpuPane(Pane):
             "Model", "Cores", "Frequency", "Load average", "Temperature"])
         self.body.pack_start(self.readouts(self.processor, self.system),
                              False, False, 0)
+        self.body.pack_start(self._features(), False, False, 0)
         self._kernel_times = None
+
+    @staticmethod
+    def _features():
+        """What the CPU supports. It never changes, so it is read once here
+        rather than carried in every snapshot."""
+        raw = cpufeatures.read_flags()
+        grid = Gtk.Grid(row_spacing=4, column_spacing=12)
+        rows = cpufeatures.describe(raw)
+        for row, (caption, text) in enumerate(rows.items()):
+            name = Gtk.Label(label=caption, xalign=0.0, yalign=0.0)
+            name.get_style_context().add_class("dim-label")
+            value = Gtk.Label(label=text, xalign=0.0, wrap=True,
+                              max_width_chars=60, selectable=True)
+            value.set_hexpand(True)
+            grid.attach(name, 0, row, 1, 1)
+            grid.attach(value, 1, row, 1, 1)
+        if raw:
+            # Everything the kernel reports, for whoever is looking for the
+            # one flag the summary does not mention.
+            every = Gtk.Label(label=" ".join(raw), xalign=0.0, wrap=True,
+                              max_width_chars=60, selectable=True)
+            every.get_style_context().add_class("dim-label")
+            expander = Gtk.Expander(label=f"All {len(raw)} flags")
+            expander.add(every)
+            grid.attach(expander, 0, len(rows), 2, 1)
+        return frame("Features", grid)
 
     def set_one_graph_per_cpu(self, per_cpu):
         self.view.set_visible_child_name("cores" if per_cpu else "single")
@@ -287,10 +318,35 @@ class MemoryPane(Pane):
         self.compressed = InfoFrame("Compressed Memory", [
             "zram stored", "zram in RAM", "zram saving",
             "zswap holds", "zswap pool"])
-        flow = self.readouts(self.physical, self.kernel, self.compressed)
+        self.modules = InfoFrame("Memory Modules", [
+            "Type", "Speed", "Slots used", "Form factor", "Modules"])
+        self._fill_modules()
+        flow = self.readouts(self.physical, self.modules, self.kernel,
+                             self.compressed)
         self.body.pack_start(flow, False, False, 0)
         self.compressed_cell = self.compressed.get_parent()
         self.compressed_cell.set_no_show_all(True)
+
+    def _fill_modules(self):
+        """The installed modules never change while the machine is up, so
+        they are read once."""
+        hw = read_memory_hardware()
+        if hw is None:
+            return                          # the frame keeps its dashes
+        self.modules.set("Type", hw.type or "-")
+        speed = f"{hw.speed:,} MT/s" if hw.speed else "-"
+        if hw.speed and hw.rated and hw.rated != hw.speed:
+            # Common, and worth seeing: an XMP/EXPO profile not enabled, or
+            # a CPU that cannot run the module at its rating.
+            speed += f"  (rated {hw.rated:,})"
+        self.modules.set("Speed", speed)
+        self.modules.set("Slots used", f"{len(hw.modules)} of {hw.slots}")
+        self.modules.set("Form factor", hw.form or "-")
+        parts = [" ".join(filter(None, (bytes_h(m.size, 0), m.part,
+                                         f"({m.locator})" if m.locator else "")))
+                 for m in hw.modules]
+        self.modules.set("Modules", "; ".join(parts))
+        self.modules.labels["Modules"].set_tooltip_text("\n".join(parts))
 
     def _row(self, meter_title, hist_title, meter, graph):
         legend = self.legend()
@@ -569,6 +625,8 @@ class GpuPane(Pane):
         classic = bool(cfg["classic_graphs"])
         self._engine_names = None
         self._engine_graphs = {}
+        self._engine_labels = {}
+        self._mem_scale = AutoScale(256 << 20)
 
         self.history = HistoryGraph(capacity=520, height=150, classic=classic,
                                     classic_series=GPU_COLOURS)
@@ -587,6 +645,16 @@ class GpuPane(Pane):
         self.engine_frame.add(holder)
         self.engine_frame.set_no_show_all(True)
         self.body.pack_start(self.engine_frame, False, False, 0)
+
+        # Its own chart, as Windows does: how full the card's memory is says
+        # something quite different from how busy its engines are.
+        self.mem_history = HistoryGraph(capacity=520, height=90, classic=classic,
+                                        classic_series=GPU_MEM_COLOURS)
+        self.register(self.mem_history)
+        self.mem_legend = self.legend()
+        self.mem_frame = frame("GPU Memory",
+                               self.stack(self.mem_history, self.mem_legend))
+        self.body.pack_start(self.mem_frame, False, False, 0)
 
         self.hardware = InfoFrame("Adapter", [
             "Name", "Driver", "PCI address", "Clock", "Temperature"])
@@ -607,12 +675,19 @@ class GpuPane(Pane):
         self.legend_label.set_markup(
             key_swatch(self.history.series_hex(0), f"Busy {gpu.busy:.0f} %"))
 
-        names = tuple(sorted(gpu.engines))
+        names = tuple(sorted(gpu.engines, key=engine_sort_key))
         if names != self._engine_names:
             self._engine_names = names
             self._rebuild_engines(names)
         for name, graph in self._engine_graphs.items():
-            graph.push(gpu.engines.get(name, 0.0) / 100.0)
+            value = gpu.engines.get(name, 0.0)
+            graph.push(value / 100.0)
+            text = f"{name}  {value:.0f} %"
+            label = self._engine_labels[name]
+            if label.get_text() != text:
+                label.set_text(text)
+
+        self._update_memory(gpu)
 
         self.hardware.set("Name", gpu.name)
         self.hardware.labels["Name"].set_tooltip_text(gpu.name)
@@ -634,15 +709,40 @@ class GpuPane(Pane):
         self.note.set_text(gpu.note)
         self.note.set_visible(bool(gpu.note))
 
+    def _update_memory(self, gpu):
+        used = gpu.mem_used
+        if gpu.mem_total:
+            title = "Dedicated GPU Memory"
+            scale = gpu.mem_total
+            text = (f"In use {bytes_h(used)} of {bytes_h(gpu.mem_total)}"
+                    f"   ·   {used / gpu.mem_total * 100:.0f} %")
+        else:
+            # An integrated GPU borrows system RAM and has no size of its
+            # own to draw against, so this one scales like the network graph.
+            title = "Shared GPU Memory"
+            scale = self._mem_scale(used)
+            text = f"In use {bytes_h(used)}   ·   scale {bytes_h(scale)}"
+        self.mem_history.push(used / scale if scale else 0.0)
+        if self.mem_frame.get_label() != f" {title} ":
+            self.mem_frame.set_label(f" {title} ")
+        self.mem_legend.set_markup(
+            key_swatch(self.mem_history.series_hex(0), text))
+
     def _rebuild_engines(self, names):
         for child in self.engine_grid.get_children():
             self.engine_grid.remove(child)
+        for graph in self._engine_graphs.values():
+            if graph in self._graphs:
+                self._graphs.remove(graph)
         self._engine_graphs.clear()
+        self._engine_labels.clear()
         if not names:
             self.engine_frame.hide()
             return
         classic = bool(self.cfg["classic_graphs"])
-        columns = min(4, max(1, len(names)))
+        # Rows of up to four, balanced so five engines read 3 + 2, not 4 + 1.
+        rows = -(-len(names) // 4)
+        columns = -(-len(names) // rows)
         for index, name in enumerate(names):
             graph = HistoryGraph(capacity=310, height=56, classic=classic,
                                  grid=(6, 4), classic_series=GPU_COLOURS)
@@ -654,6 +754,10 @@ class GpuPane(Pane):
             box.pack_start(label, False, False, 0)
             self.engine_grid.attach(box, index % columns, index // columns, 1, 1)
             self._engine_graphs[name] = graph
+            self._engine_labels[name] = label
             self._graphs.append(graph)
+            # Engines can turn up after the pane did, Tank Mode or not.
+            if self.cfg["tank_mode"]:
+                graph.set_tank_mode(True)
         self.engine_frame.set_no_show_all(False)
         self.engine_frame.show_all()

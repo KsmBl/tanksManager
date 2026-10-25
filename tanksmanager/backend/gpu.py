@@ -14,8 +14,8 @@ it is cheap enough to do on every sample from the worker thread.
 
 from __future__ import annotations
 
+import functools
 import os
-import shlex
 import shutil
 import subprocess
 import time
@@ -28,14 +28,44 @@ VENDORS = {
 }
 
 # Windows names the engines 3D / Copy / Video Decode / Video Encode; the
-# kernel uses the driver's own vocabulary.
+# kernel uses the driver's own vocabulary. Intel's video engines (vcs) do
+# both directions, so they get a label that says so; AMD and NVIDIA report
+# the two separately.
 ENGINE_LABELS = {
     "render": "3D", "rcs": "3D", "gfx": "3D",
-    "copy": "Copy", "bcs": "Copy", "blitter": "Copy",
-    "video": "Video Decode", "vcs": "Video Decode", "dec": "Video Decode",
+    "compute": "Compute", "ccs": "Compute",
+    "copy": "Copy", "bcs": "Copy", "blitter": "Copy", "dma": "Copy",
     "video-enhance": "Video Enhance", "vecs": "Video Enhance",
-    "enc": "Video Encode", "compute": "Compute", "ccs": "Compute",
+    "vpe": "Video Enhance",
+    "video": "Video Encode/Decode", "vcs": "Video Encode/Decode",
+    "dec": "Video Decode", "enc": "Video Encode",
+    "jpeg": "JPEG", "ofa": "Optical Flow",
 }
+# The order the engine graphs are laid out in; anything else follows.
+ENGINE_ORDER = ["3D", "3D / Compute", "Compute", "Copy", "Video Decode",
+                "Video Encode", "Video Encode/Decode", "Video Enhance", "JPEG",
+                "Optical Flow"]
+
+# What nvidia-smi is asked for, and the engine each utilisation reads into.
+NVIDIA_FIELDS = ("pci.bus_id", "utilization.gpu", "memory.used",
+                 "memory.total", "clocks.sm", "temperature.gpu",
+                 "utilization.encoder", "utilization.decoder",
+                 "utilization.jpeg", "utilization.ofa")
+NVIDIA_ENGINES = {
+    # utilization.gpu is any kernel running at all - graphics or CUDA.
+    "utilization.gpu": "3D / Compute",
+    "utilization.encoder": "Video Encode",
+    "utilization.decoder": "Video Decode",
+    "utilization.jpeg": "JPEG",
+    "utilization.ofa": "Optical Flow",
+}
+
+
+def engine_sort_key(label: str):
+    try:
+        return (ENGINE_ORDER.index(label), label)
+    except ValueError:
+        return (len(ENGINE_ORDER), label)
 
 
 @dataclass(slots=True)
@@ -72,27 +102,46 @@ def _read_int(path, default=0):
         return default
 
 
-def _lspci_names() -> dict:
-    """PCI address -> human readable device name."""
-    if not shutil.which("lspci"):
-        return {}
-    try:
-        out = subprocess.run(["lspci", "-mm", "-D"], capture_output=True,
-                             text=True, timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    names = {}
-    for line in out.splitlines():
+# Where distributions keep the PCI ID database lspci itself reads.
+PCI_IDS = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids",
+           "/usr/share/pci.ids")
+
+
+@functools.lru_cache(maxsize=None)
+def _pci_name(vendor: str, device: str, paths=PCI_IDS) -> str:
+    """Human readable name for a PCI vendor/device pair, "" if unknown.
+
+    This used to come from `lspci`, but lspci reads every device's config
+    space, and on a laptop that wakes a discrete GPU out of runtime suspend:
+    two seconds and more of startup spent waiting for the card to power up,
+    and battery spent on it too. The IDs are in sysfs and the names in the
+    same database lspci uses, so looking them up never touches the hardware.
+    """
+    vendor = vendor.lower().removeprefix("0x")
+    device = device.lower().removeprefix("0x")
+    for path in paths:
         try:
-            parts = shlex.split(line)
-        except ValueError:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        if len(parts) < 4:
-            continue
-        address, _cls, vendor, device = parts[0], parts[1], parts[2], parts[3]
-        vendor = vendor.replace(" Corporation", "").replace(" Inc.", "")
-        names[address] = f"{vendor} {device}"
-    return names
+        with fh:
+            vendor_name = None
+            for line in fh:
+                if vendor_name is None:
+                    if line.startswith(vendor + "  "):
+                        vendor_name = line[len(vendor):].strip()
+                    continue
+                if line.startswith("#"):
+                    continue                # comments sit inside vendor blocks
+                if not line.startswith("\t"):
+                    break                   # past this vendor's devices
+                if line.startswith("\t" + device + "  "):
+                    vendor_name = (vendor_name.replace(" Corporation", "")
+                                   .replace(" Inc.", ""))
+                    return f"{vendor_name} {line[len(device) + 1:].strip()}"
+            if vendor_name is not None:
+                return ""                   # known vendor, unknown device
+    return ""
 
 
 def _engine_label(raw: str) -> str:
@@ -105,12 +154,72 @@ def _engine_label(raw: str) -> str:
     return raw.replace("-", " ").title()
 
 
+_UNITS = {"": 1, "B": 1, "KIB": 1 << 10, "MIB": 1 << 20, "GIB": 1 << 30}
+
+
+def parse_nvidia_smi(out: str) -> dict:
+    """nvidia-smi CSV, one line per card, in NVIDIA_FIELDS order.
+
+    Older drivers and smaller cards answer [N/A] for the engines they do not
+    have or cannot meter; those are left out rather than read as zero.
+    """
+    stats = {}
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 6:
+            continue
+        row = dict(zip(NVIDIA_FIELDS, parts))
+
+        def number(field):
+            try:
+                return float(row.get(field, ""))
+            except ValueError:
+                return None
+
+        busy = number("utilization.gpu")
+        if busy is None:
+            continue
+        engines = {}
+        for field, label in NVIDIA_ENGINES.items():
+            value = number(field)
+            if value is not None:
+                engines[label] = value
+        # nvidia-smi writes the PCI domain with eight digits
+        # (00000000:01:00.0) where sysfs uses four (0000:01:00.0).
+        stats[parts[0].lower()[-12:]] = {
+            "busy": busy,
+            "mem_used": int(number("memory.used") or 0) << 20,
+            "mem_total": int(number("memory.total") or 0) << 20,
+            "freq": number("clocks.sm") or 0.0,
+            "temp": number("temperature.gpu") or 0.0,
+            "engines": engines,
+        }
+    return stats
+
+
+def _fdinfo_bytes(value: str) -> int:
+    """'13752 KiB' -> bytes. The DRM fdinfo spec allows a unit suffix."""
+    number, _, unit = value.partition(" ")
+    try:
+        return int(number) * _UNITS.get(unit.strip().upper(), 1)
+    except ValueError:
+        return 0
+
+
 def scan_fdinfo(proc_root="/proc") -> tuple:
     """Walk /proc/*/fdinfo once and total up the DRM engine counters.
 
     Returns (per_dev, per_pid):
-      per_dev  pdev -> {"engines": {name: ns}, "mem": bytes, "clients": n}
+      per_dev  pdev -> {"engines": {name: ns}, "capacity": {name: n},
+                        "mem": bytes, "clients": n}
       per_pid  pid  -> {engine name: ns}
+
+    `capacity` is how many engines of a class the device has (i915 has two
+    video engines on many parts) - the busy time is summed over all of them,
+    so it has to be divided by this to stay a percentage.
+
+    Memory is what the clients have allocated (drm-total-*), falling back to
+    what is resident where a driver does not report the total.
 
     Several file descriptors can share one drm-client-id and each reports the
     same running totals, so clients are de-duplicated before summing.  A
@@ -139,7 +248,8 @@ def scan_fdinfo(proc_root="/proc") -> tuple:
             pdev = ""
             client = ""
             engines = {}
-            memory = 0
+            capacity = {}
+            total = resident = 0
             for line in blob.decode("utf-8", "replace").splitlines():
                 key, _, value = line.partition(":")
                 value = value.strip()
@@ -147,24 +257,32 @@ def scan_fdinfo(proc_root="/proc") -> tuple:
                     pdev = value
                 elif key == "drm-client-id":
                     client = value
+                elif key.startswith("drm-engine-capacity-"):
+                    try:
+                        capacity[key[len("drm-engine-capacity-"):]] = int(value)
+                    except ValueError:
+                        pass
                 elif key.startswith("drm-engine-"):
                     try:
                         engines[key[len("drm-engine-"):]] = int(value.split()[0])
                     except (ValueError, IndexError):
                         pass
-                elif key.startswith("drm-resident-"):
-                    try:
-                        memory += int(value.split()[0])
-                    except (ValueError, IndexError):
-                        pass
+                elif key.startswith("drm-total-"):
+                    total += _fdinfo_bytes(value)
+                elif key.startswith(("drm-resident-", "drm-memory-")):
+                    resident += _fdinfo_bytes(value)
             if not pdev or not engines:
                 continue
+            memory = total or resident
             ident = (pdev, client or f"{pid}/{fd}")
             if ident in seen:
                 continue
             seen[ident] = True
-            bucket = per_dev.setdefault(pdev, {"engines": {}, "mem": 0, "clients": 0})
+            bucket = per_dev.setdefault(
+                pdev, {"engines": {}, "capacity": {}, "mem": 0, "clients": 0})
             bucket["clients"] += 1
+            for name, count in capacity.items():
+                bucket["capacity"][name] = max(bucket["capacity"].get(name, 1), count)
             bucket["mem"] += memory
             for name, ns in engines.items():
                 bucket["engines"][name] = bucket["engines"].get(name, 0) + ns
@@ -176,18 +294,20 @@ def scan_fdinfo(proc_root="/proc") -> tuple:
 
 class GpuSampler:
     def __init__(self):
-        self._names = _lspci_names()
-        self._names_stale = False
         self._cards = self._detect()
         self._prev = {}                     # pdev -> {engine: ns}
         self._prev_proc = {}                # pid -> {engine: ns}
         self._prev_ts = time.monotonic()
         self._nvidia = shutil.which("nvidia-smi")
+        self._mem_total = {}                # pdev -> VRAM size, kept over sleep
+        # pdev -> engine labels this device is known to have. Kept once
+        # seen, so an engine nothing is using reads 0 % rather than
+        # vanishing from the pane.
+        self._engines = {}
         self.proc_busy = {}                 # pid -> 0..100, last per-process pass
 
     def _detect(self):
         cards = []
-        self._names_stale = False
         try:
             entries = sorted(os.listdir("/sys/class/drm"))
         except OSError:
@@ -207,15 +327,32 @@ class GpuSampler:
             except OSError:
                 pass
             vendor = _read(f"{base}/device/vendor")
-            if pdev not in self._names and not self._names_stale:
-                # An adapter we have never seen: refresh the PCI name table
-                # once so a hotplugged card gets its real name, not "AMD GPU".
-                self._names_stale = True
-                self._names = _lspci_names()
-            name = self._names.get(pdev) or f"{VENDORS.get(vendor, 'Unknown')} GPU"
+            device = _read(f"{base}/device/device")
+            name = (_pci_name(vendor, device)
+                    or f"{VENDORS.get(vendor, 'Unknown')} GPU")
+            asleep = _read(f"{base}/device/power/runtime_status") == "suspended"
             cards.append({"card": entry, "base": base, "pdev": pdev,
-                          "driver": driver, "name": name})
+                          "driver": driver, "name": name, "asleep": asleep})
         return cards
+
+    def _known_engines(self, card):
+        """The engines a device has, whether or not anything is using them.
+
+        i915 lists them in sysfs and NVIDIA's are fixed; for the rest the set
+        is learnt from fdinfo as clients use them.
+        """
+        known = self._engines.get(card["pdev"])
+        if known is None:
+            known = set()
+            try:
+                known.update(_engine_label(e)
+                             for e in os.listdir(f"{card['base']}/engine"))
+            except OSError:
+                pass
+            if card["driver"] == "nvidia":
+                known.update(NVIDIA_ENGINES.values())
+            self._engines[card["pdev"]] = known
+        return known
 
     def _hwmon_temp(self, base):
         hwmon = f"{base}/device/hwmon"
@@ -233,28 +370,12 @@ class GpuSampler:
             return {}
         try:
             out = subprocess.run(
-                [self._nvidia, "--query-gpu=pci.bus_id,utilization.gpu,"
-                 "memory.used,memory.total,clocks.sm,temperature.gpu",
+                [self._nvidia, "--query-gpu=" + ",".join(NVIDIA_FIELDS),
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=5).stdout
         except (OSError, subprocess.SubprocessError):
             return {}
-        stats = {}
-        for line in out.splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 6:
-                continue
-            try:
-                stats[parts[0].lower()] = {
-                    "busy": float(parts[1]),
-                    "mem_used": int(float(parts[2])) * 1024 * 1024,
-                    "mem_total": int(float(parts[3])) * 1024 * 1024,
-                    "freq": float(parts[4]),
-                    "temp": float(parts[5]),
-                }
-            except ValueError:
-                continue
-        return stats
+        return parse_nvidia_smi(out)
 
     def _update_proc_busy(self, per_pid, elapsed):
         """Turn per-PID engine counters into a percentage.
@@ -300,9 +421,10 @@ class GpuSampler:
         elapsed = max(1e-6, now - self._prev_ts)
         self._prev_ts = now
 
-        need_fdinfo = any(
-            not os.path.exists(f"{c['base']}/device/gpu_busy_percent")
-            and c["driver"] != "nvidia" for c in self._cards)
+        # The engine breakdown comes from fdinfo for every driver except
+        # NVIDIA's, so the walk is needed whenever such a card is awake.
+        need_fdinfo = any(c["driver"] != "nvidia" and not c["asleep"]
+                          for c in self._cards)
         if need_fdinfo or per_process:
             fdinfo, per_pid = scan_fdinfo()
         else:
@@ -313,17 +435,51 @@ class GpuSampler:
             self.proc_busy = {}
             self._prev_proc = {}
         nvidia = self._nvidia_stats() if any(
-            c["driver"] == "nvidia" for c in self._cards) else {}
+            c["driver"] == "nvidia" and not c["asleep"]
+            for c in self._cards) else {}
 
         out = []
         for card in self._cards:
             base, pdev = card["base"], card["pdev"]
+            known = self._known_engines(card)
             info = GpuInfo(key=pdev or card["card"], name=card["name"],
                            driver=card["driver"] or "unknown", pdev=pdev)
+            if card["asleep"]:
+                # A discrete GPU in runtime suspend is idle by definition,
+                # and asking it anything - nvidia-smi, or the driver's own
+                # sysfs counters - powers it back up. That took two seconds
+                # every time, and polling it twice a second meant the card
+                # never got to sleep while this app was open.
+                info.mem_total = self._mem_total.get(pdev, 0)
+                info.engines = dict.fromkeys(known, 0.0)
+                info.source = "power state (asleep)"
+                info.note = "The GPU is powered down, so it is not doing anything."
+                self._prev.pop(pdev, None)
+                out.append(info)
+                continue
             info.freq = float(_read_int(f"{base}/gt_act_freq_mhz")
                               or _read_int(f"{base}/device/pp_dpm_sclk", 0))
             info.freq_max = float(_read_int(f"{base}/gt_max_freq_mhz"))
             info.temp = self._hwmon_temp(base)
+
+            engines = {}
+            bucket = fdinfo.get(pdev)
+            if bucket:
+                prev = self._prev.get(pdev, {})
+                for name, ns in bucket["engines"].items():
+                    delta = ns - prev.get(name, ns)
+                    if delta < 0:               # a client exited; totals reset
+                        delta = 0
+                    # Busy time is summed over every engine of the class.
+                    capacity = max(1, bucket["capacity"].get(name, 1))
+                    pct = min(100.0, delta / (elapsed * 1e9 * capacity) * 100.0)
+                    label = _engine_label(name)
+                    engines[label] = max(engines.get(label, 0.0), pct)
+                info.mem_used = bucket["mem"]
+                info.clients = bucket["clients"]
+                self._prev[pdev] = dict(bucket["engines"])
+            else:
+                self._prev.pop(pdev, None)
 
             busy_path = f"{base}/device/gpu_busy_percent"
             nv = nvidia.get(pdev.lower())
@@ -334,31 +490,18 @@ class GpuSampler:
                 info.mem_total = _read_int(f"{base}/device/mem_info_vram_total")
             elif nv:
                 info.busy = nv["busy"]
+                engines.update(nv["engines"])
                 info.mem_used, info.mem_total = nv["mem_used"], nv["mem_total"]
                 info.freq = info.freq or nv["freq"]
                 info.temp = info.temp or nv["temp"]
                 info.source = "nvidia-smi"
+                self._mem_total[pdev] = info.mem_total
             else:
-                bucket = fdinfo.get(pdev)
                 info.source = "drm fdinfo"
-                info.note = ("Engine time is summed from the processes this "
-                             "user may inspect.")
-                if bucket:
-                    prev = self._prev.get(pdev, {})
-                    engines = {}
-                    for name, ns in bucket["engines"].items():
-                        delta = ns - prev.get(name, ns)
-                        if delta < 0:           # a client exited; totals reset
-                            delta = 0
-                        pct = min(100.0, delta / (elapsed * 1e9) * 100.0)
-                        engines[_engine_label(name)] = max(
-                            engines.get(_engine_label(name), 0.0), pct)
-                    info.engines = engines
-                    info.busy = max(engines.values()) if engines else 0.0
-                    info.mem_used = bucket["mem"]
-                    info.clients = bucket["clients"]
-                    self._prev[pdev] = dict(bucket["engines"])
-                else:
-                    self._prev.pop(pdev, None)
+                info.note = ("Engine time and memory are summed from the "
+                             "processes this user may inspect.")
+                info.busy = max(engines.values(), default=0.0)
+            known.update(engines)
+            info.engines = {label: engines.get(label, 0.0) for label in known}
             out.append(info)
         return out

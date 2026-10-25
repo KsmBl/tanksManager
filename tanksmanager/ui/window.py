@@ -34,6 +34,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.cfg = cfg
         self._last = None
         self._status_reset = 0
+        self._fitted = False
         self._wayland = Gdk.Display.get_default().__class__.__name__.startswith("Wayland")
 
         self.set_default_size(*(cfg["window"] or [760, 560]))
@@ -91,10 +92,68 @@ class MainWindow(Gtk.ApplicationWindow):
         self.connect("window-state-event", self._on_state)
 
         index = min(max(0, int(cfg["tab"])), len(pages) - 1)
+        root.show_all()
+        self._fit_content()
         self.show_all()
         self.notebook.set_current_page(index)
         self.perf_tab.apply_options()
         self._apply_always_on_top()
+
+    def _fit_content(self):
+        """Open at least large enough that nothing starts out clipped.
+
+        Every tab scrolls, so the window's own size request says nothing
+        about how much room the content would like - the Performance panes
+        would happily open cut off at the right and the bottom. Asking the
+        scrollers to pass their content's natural size up for one
+        measurement gets the real figure. Only the Performance card on show
+        is measured - sizing for the widest and tallest of all of them
+        opens a window mostly made of empty space. It only ever grows the
+        window, and never past the monitor's work area.
+
+        The card is measured by hand rather than by propagation: a scroller
+        passing its natural height up reports the height at the content's
+        *minimum* width, where every wrapping line wraps and the read-outs
+        stack one above the other - hundreds of pixels too tall.
+
+        Done once before the window is shown, and once more when the first
+        sample has filled in the text.
+        """
+        if self.cfg["maximised"]:
+            return False
+        stack = self.perf_tab.stack
+        sidebar = self.perf_tab.sidebar
+        pane = stack.get_visible_child()
+        stack.set_homogeneous(False)
+        sidebar.set_propagate_natural_width(True)
+        sidebar.set_propagate_natural_height(True)
+        if pane is not None:
+            content = pane.get_child()
+            _min, wide = content.get_preferred_width()
+            _min, tall = content.get_preferred_height_for_width(wide)
+            pane.set_min_content_width(wide)
+            pane.set_min_content_height(tall)
+        _minimum, natural = self.get_preferred_size()
+        if pane is not None:
+            pane.set_min_content_width(-1)
+            pane.set_min_content_height(-1)
+        sidebar.set_propagate_natural_width(False)
+        sidebar.set_propagate_natural_height(False)
+        stack.set_homogeneous(True)
+
+        mapped = self.get_mapped()
+        width, height = self.get_size() if mapped else self.get_default_size()
+        width, height = max(width, natural.width), max(height, natural.height)
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        if monitor is not None:
+            area = monitor.get_workarea()
+            width, height = min(width, area.width), min(height, area.height)
+        if mapped:
+            self.resize(width, height)
+        else:
+            self.set_default_size(width, height)
+        return False
 
     # -- chrome -------------------------------------------------------------
     def _build_menu(self):
@@ -247,6 +306,11 @@ class MainWindow(Gtk.ApplicationWindow):
         elif not self._status_reset:
             self.status_left.set_text(self._idle_status())
         self._refresh_current_tab()
+        if not self._fitted:
+            # The readouts are empty until the first sample fills them, and
+            # a CPU model string is a good deal wider than nothing.
+            self._fitted = True
+            GLib.idle_add(self._fit_content)
         return False
 
     def _idle_status(self):
