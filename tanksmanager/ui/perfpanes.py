@@ -237,7 +237,9 @@ class CpuPane(Pane):
         self.total_label.set_text(f"Total {s.cpu_total:.0f} %")
         if self._kernel_times:
             kernel = s.cpu_kernel / 100.0
-            self.history.push(kernel, max(0.0, s.cpu_total / 100.0 - kernel))
+            self.history.push(kernel, max(0.0, s.cpu_total / 100.0 - kernel),
+                              label=f"{s.cpu_total:.0f} %\n"
+                                    f"kernel {s.cpu_kernel:.0f} %")
         else:
             self.history.push(s.cpu_total / 100.0)
         self.cores.push(s.cpu_cores, kernels)
@@ -362,7 +364,8 @@ class MemoryPane(Pane):
         used = mem.total - mem.available
         frac = used / mem.total if mem.total else 0.0
         self.mem_meter.set_value(frac, 0.0, bytes_h(used, 0))
-        self.mem_history.push(frac)
+        self.mem_history.push(
+            frac, label=f"{bytes_h(used)} ({frac * 100:.0f} %)")
         self.mem_legend.set_text(
             f"In use {bytes_h(used)} of {bytes_h(mem.total)}   ·   "
             f"cached {bytes_h(getattr(mem, 'cached', 0))}   ·   "
@@ -414,7 +417,11 @@ class MemoryPane(Pane):
         self.swap_meter.set_value(used / total if total else 0.0, 0.0,
                                   bytes_h(used, 0))
         scale = self._swap_scale(used, total)
-        self.swap_history.push(drive_used / scale, zram_used / scale)
+        self.swap_history.push(
+            drive_used / scale, zram_used / scale,
+            label=(f"On drive {bytes_h(drive_used)}\n" if drive else "")
+            + (f"In zram {bytes_h(zram_used)}\n" if zram else "")
+            + f"Total {bytes_h(used)}")
 
         drive_text = (f"On drive {bytes_h(drive_used)} of {bytes_h(drive_size)}"
                       if drive else "On drive: none")
@@ -442,7 +449,9 @@ class MemoryPane(Pane):
         self.zram_meter.set_value(stored / capacity if capacity else 0.0, 0.0,
                                   bytes_h(stored, 0))
         scale = self._zram_scale(max(stored, in_ram), capacity)
-        self.zram_history.push(stored / scale, in_ram / scale)
+        self.zram_history.push(
+            stored / scale, in_ram / scale,
+            label=f"Stored {bytes_h(stored)}\nIn RAM {bytes_h(in_ram)}")
 
         algorithms = ", ".join(sorted({z.algorithm for z in zrams if z.algorithm}))
         names = ", ".join(f"/dev/{z.name} ({z.used_as})" for z in zrams)
@@ -498,7 +507,10 @@ class NetPane(Pane):
         total = nic.recv_bps + nic.sent_bps
         cap = nic.speed * 125000.0 if nic.speed else 0
         scale = self._scale(total, cap)
-        self.history.push(nic.recv_bps / scale, nic.sent_bps / scale)
+        self.history.push(
+            nic.recv_bps / scale, nic.sent_bps / scale,
+            label=f"Receive {bits_rate(nic.recv_bps)}\n"
+                  f"Send {bits_rate(nic.sent_bps)}")
         self.legend_label.set_markup(
             key_swatch(self.history.series_hex(0),
                        f"Receive {bits_rate(nic.recv_bps)}")
@@ -564,7 +576,10 @@ class DiskPane(Pane):
             return
         self.active.push(drive.active / 100.0)
         scale = self._scale(drive.total_bps)
-        self.transfer.push(drive.read_bps / scale, drive.write_bps / scale)
+        self.transfer.push(
+            drive.read_bps / scale, drive.write_bps / scale,
+            label=f"Read {rate(drive.read_bps) or '0 B/s'}\n"
+                  f"Write {rate(drive.write_bps) or '0 B/s'}")
 
         self.active_legend.set_text(f"{drive.active:.0f} % of the last second "
                                     f"had at least one request in flight")
@@ -722,7 +737,8 @@ class GpuPane(Pane):
             title = "Shared GPU Memory"
             scale = self._mem_scale(used)
             text = f"In use {bytes_h(used)}   ·   scale {bytes_h(scale)}"
-        self.mem_history.push(used / scale if scale else 0.0)
+        self.mem_history.push(used / scale if scale else 0.0,
+                              label=bytes_h(used) or "0 B")
         if self.mem_frame.get_label() != f" {title} ":
             self.mem_frame.set_label(f" {title} ")
         self.mem_legend.set_markup(

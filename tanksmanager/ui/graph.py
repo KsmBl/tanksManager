@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import colorsys
 import math
+import time
 from collections import deque
 
 import cairo
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gtk, Gdk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gtk, Gdk, GLib, Pango, PangoCairo  # noqa: E402
 
 from .tankmode import Battlefield
 
@@ -113,6 +114,21 @@ class Palette:
         return self._series[index % len(self._series)]
 
 
+def ago(seconds) -> str:
+    """How long before now a reading was taken, for the hover popup."""
+    seconds = max(0.0, seconds)
+    if seconds < 1.0:
+        return "now"
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s} s ago"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m} min {s} s ago" if s else f"{m} min ago"
+    h, m = divmod(m, 60)
+    return f"{h} h {m} min ago" if m else f"{h} h ago"
+
+
 def _draw_text(cr, x, y, text, colour, size=9.5, widget=None):
     """Centre `text` on x, baseline-ish at y, using the theme font family."""
     layout = PangoCairo.create_layout(cr)
@@ -189,7 +205,7 @@ class HistoryGraph(Gtk.DrawingArea):
 
     def __init__(self, capacity=120, series=1, height=90, classic=False,
                  grid=(12, 6), stacked=False, classic_series=None,
-                 squash=True):
+                 squash=True, hover=True):
         super().__init__()
         self.capacity = capacity
         self.classic = classic
@@ -203,11 +219,104 @@ class HistoryGraph(Gtk.DrawingArea):
         # Optional per-series colour override, used for the red/green split.
         self.classic_series = classic_series
         self._data = [deque([0.0] * capacity, maxlen=capacity) for _ in range(series)]
+        # When each sample was taken, and how to describe it in real units.
+        # The plotted values are scaled to the plate, often by an axis that
+        # has since moved, so the caller says what a reading meant as it
+        # hands it over.
+        self._times = deque([None] * capacity, maxlen=capacity)
+        self._labels = deque([None] * capacity, maxlen=capacity)
+        self._hover_x = None
+        self._hover_tick = 0
         self._phase = 0
         self._outline = []              # topmost series, for Tank Mode
         self._battlefield = None
         self.set_size_request(-1, height)
         self.connect("draw", self._on_draw)
+        if hover:
+            self.add_events(Gdk.EventMask.POINTER_MOTION_MASK
+                            | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+            self.connect("motion-notify-event", self._on_motion)
+            self.connect("leave-notify-event", self._on_leave)
+            self.connect("unmap", self._on_leave)
+
+    # -- hover --------------------------------------------------------------
+    def _on_motion(self, _widget, event):
+        self._hover_x = event.x
+        if not self._hover_tick:
+            # Keeps the "n s ago" honest while updates are paused.
+            self._hover_tick = GLib.timeout_add(1000, self._tick)
+        self.queue_draw()
+        return False
+
+    def _on_leave(self, *_args):
+        self._hover_x = None
+        if self._hover_tick:
+            GLib.source_remove(self._hover_tick)
+            self._hover_tick = 0
+        self.queue_draw()
+        return False
+
+    def _tick(self):
+        self.queue_draw()
+        return True
+
+    def _default_label(self, values):
+        if len(values) == 1:
+            return f"{values[0] * 100:.0f} %"
+        if self.stacked:
+            return f"{min(1.0, sum(values)) * 100:.0f} %"
+        return "  ·  ".join(f"{v * 100:.0f} %" for v in values)
+
+    def _draw_hover(self, cr, pal, w, h, outlines):
+        n = self.capacity
+        index = int(round(self.x_sample(self._hover_x, w)))
+        index = max(0, min(n - 1, index))
+        stamp = self._times[index]
+        if stamp is None:
+            return                      # before the first reading
+        x = round(self.sample_x(index, w)) + 0.5
+
+        cr.set_source_rgba(*pal.text, 0.8)
+        cr.set_line_width(1.0)
+        cr.move_to(x, 0)
+        cr.line_to(x, h)
+        cr.stroke()
+
+        for i, outline in enumerate(outlines):
+            cr.set_source_rgb(*self._colour(pal, i))
+            cr.arc(x, h - outline[index] * (h - 1), 2.5, 0, 2 * math.pi)
+            cr.fill()
+
+        label = self._labels[index]
+        if label is None:
+            label = self._default_label([d[index] for d in self._data])
+        text = f"{label}\n{ago(time.monotonic() - stamp)}"
+
+        layout = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription("Sans")
+        desc.set_size(int(8.5 * Pango.SCALE))
+        layout.set_font_description(desc)
+        layout.set_text(text, -1)
+        tw, th = layout.get_pixel_size()
+        pad = 4
+        if th + 2 * pad > h - 6:
+            # The per-core plates are too short for a stack of lines.
+            layout.set_text(text.replace("\n", "  ·  "), -1)
+            tw, th = layout.get_pixel_size()
+        bw, bh = tw + 2 * pad, th + 2 * pad
+        # Beside the line, on whichever side has room.
+        bx = x + 6 if x + 6 + bw <= w - 2 else x - 6 - bw
+        bx = max(2, min(bx, w - 2 - bw))
+        by = 3
+        cr.set_source_rgba(*pal.bg, 0.92)
+        cr.rectangle(bx, by, bw, bh)
+        cr.fill()
+        cr.set_source_rgb(*pal.frame)
+        cr.rectangle(bx + 0.5, by + 0.5, bw - 1, bh - 1)
+        cr.stroke()
+        cr.set_source_rgb(*pal.text)
+        cr.move_to(bx + pad, by + pad)
+        PangoCairo.show_layout(cr, layout)
 
     # -- tank mode ----------------------------------------------------------
     def set_tank_mode(self, enabled: bool):
@@ -342,10 +451,15 @@ class HistoryGraph(Gtk.DrawingArea):
         return [r for r in runs if r[1] > r[0]]
 
     # -- data ---------------------------------------------------------------
-    def push(self, *values):
+    def push(self, *values, label=None):
+        """Add one reading per series, scaled 0-1. `label` is what the
+        hover popup says it was, in real units; without one it shows the
+        values as percentages."""
         for i, value in enumerate(values):
             if i < len(self._data):
                 self._data[i].append(max(0.0, min(1.0, float(value))))
+        self._times.append(time.monotonic())
+        self._labels.append(label)
         self._phase = (self._phase + 1) % max(1, self.capacity)
         if self._battlefield is not None:
             # Damage belongs to the samples it was done to, so it moves left
@@ -367,6 +481,8 @@ class HistoryGraph(Gtk.DrawingArea):
         for d in self._data:
             d.clear()
             d.extend([0.0] * self.capacity)
+        self._times.extend([None] * self.capacity)
+        self._labels.extend([None] * self.capacity)
         self.queue_draw()
 
     def latest(self, index=0):
@@ -512,6 +628,9 @@ class HistoryGraph(Gtk.DrawingArea):
             # through the data, then everything alight goes over the lot.
             self._battlefield.draw_damage(cr, w, h)
             self._battlefield.draw_fire(cr, w, h)
+
+        if self._hover_x is not None and outlines:
+            self._draw_hover(cr, pal, w, h, outlines)
 
         cr.set_source_rgb(*pal.frame)
         cr.set_line_width(1.0)
@@ -664,7 +783,9 @@ class CoreGrid(Gtk.Grid):
             total = values[i] / 100.0 if i < len(values) else 0.0
             if kernels is not None:
                 kernel = kernels[i] / 100.0 if i < len(kernels) else 0.0
-                graph.push(kernel, max(0.0, total - kernel))
+                graph.push(kernel, max(0.0, total - kernel),
+                           label=f"{total * 100:.0f} %\n"
+                                 f"kernel {kernel * 100:.0f} %")
             else:
                 graph.push(total)
 
