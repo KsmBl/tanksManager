@@ -11,8 +11,7 @@ from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
 import psutil
 
 from .. import APP_NAME, __version__
-from ..backend import actions
-from ..backend.sampler import NPROC
+from ..backend import machine
 from ..backend.units import bytes_h, cpu_time, wallclock, nice_label
 
 
@@ -116,7 +115,7 @@ class PropertiesDialog(Gtk.Window):
                 ("Terminal", safe(p.terminal, "") or "-"),
                 ("Open files", len(safe(p.open_files, []) or [])),
                 ("File descriptors", safe(p.num_fds, "-")),
-                ("CPU affinity", ", ".join(str(c) for c in (actions.get_affinity(self.pid) or []))),
+                ("CPU affinity", ", ".join(str(c) for c in (machine.current.actions.get_affinity(self.pid) or []))),
             ]
             self.notebook.append_page(_grid_page(general), Gtk.Label(label="General"))
 
@@ -191,7 +190,7 @@ class AffinityDialog(Gtk.Dialog):
         self.add_button("_OK", Gtk.ResponseType.OK)
         self.set_default_response(Gtk.ResponseType.OK)
 
-        current = set(actions.get_affinity(proc.pid) or range(NPROC))
+        current = set(machine.current.actions.get_affinity(proc.pid) or range(machine.current.nproc))
         area = self.get_content_area()
         area.set_border_width(12)
         area.set_spacing(8)
@@ -201,8 +200,8 @@ class AffinityDialog(Gtk.Dialog):
 
         grid = Gtk.Grid(row_spacing=2, column_spacing=16)
         self.checks = []
-        per_col = (NPROC + 3) // 4 if NPROC > 8 else NPROC
-        for i in range(NPROC):
+        per_col = (machine.current.nproc + 3) // 4 if machine.current.nproc > 8 else machine.current.nproc
+        for i in range(machine.current.nproc):
             check = Gtk.CheckButton(label=f"CPU {i}")
             check.set_active(i in current)
             grid.attach(check, i // per_col, i % per_col, 1, 1)
