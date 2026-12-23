@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Build the whole window once, let it settle, and shut it down.
 
+With --remote, the window shows another machine: this one again, reached
+through `tanksmanager --serve` on a pipe, as `--remote HOST` reaches it by ssh.
+
 Run under Xvfb in CI.  This is deliberately not a pytest module: it needs a
 display and a GTK main loop, so it stays a standalone script that exits
 non-zero if anything raises.  It exists because the bugs that actually got
@@ -27,7 +30,9 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib  # noqa: E402
 
+from tanksmanager.backend import machine  # noqa: E402
 from tanksmanager.backend.config import Config  # noqa: E402
+from tanksmanager.backend.remote import Remote  # noqa: E402
 from tanksmanager.ui.window import MainWindow  # noqa: E402
 
 failures = []
@@ -50,6 +55,10 @@ sys.excepthook = _record
 def main():
     app = Gtk.Application(application_id="de.synthelicz.TanksManagerSmoke")
 
+    remote = "--remote" in sys.argv[1:]
+    if remote:
+        machine.use(Remote("smoke", argv=[sys.executable, "-m", "tanksmanager", "--serve"]))
+
     def on_activate(application):
         window = MainWindow(application, Config())
 
@@ -61,6 +70,16 @@ def main():
                     window.notebook.set_current_page(page)
                     while Gtk.events_pending():
                         Gtk.main_iteration()
+
+                if remote:
+                    # this machine's windows, users and services are not shown
+                    shown = [window.notebook.get_tab_label_text(window.notebook.get_nth_page(i))
+                             for i in range(window.notebook.get_n_pages())
+                             if window.notebook.get_nth_page(i).get_visible()]
+                    assert shown == ["Processes", "Performance"], shown
+                    assert machine.current.name in window.get_title()
+                    assert window._last is not None, "no snapshot came from the serving end"
+                    assert window._last.procs, "the snapshot from the serving end has no processes"
 
                 # A snapshot has to survive the trip through the UI.
                 window.sampler.refresh_now()
@@ -169,6 +188,7 @@ def main():
 
     app.connect("activate", on_activate)
     app.run([])
+    machine.current.close()
     if failures:
         print(f"GUI smoke test FAILED: {len(failures)} unhandled "
               f"exception(s), first was {failures[0]!r}", file=sys.stderr)

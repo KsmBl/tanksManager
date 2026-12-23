@@ -14,7 +14,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GObject, GLib, Pango  # noqa: E402
 
-from ..backend import actions, icons
+from ..backend import icons, machine
 from ..backend.units import (bytes_h, kib, rate, cpu_time, wallclock,
                              nice_label, percent)
 
@@ -580,7 +580,7 @@ class ProcessTab(Gtk.Box):
         prio_menu = Gtk.Menu()
         current = procs[0].nice if procs else 0
         group = []
-        for label, value in actions.PRIORITIES:
+        for label, value in machine.current.actions.PRIORITIES:
             item = Gtk.RadioMenuItem(label=label, group=group[0] if group else None)
             group.append(item)
             item.set_active(not many and value == current)
@@ -591,11 +591,11 @@ class ProcessTab(Gtk.Box):
         menu.append(prio)
 
         affinity = add("Set _Affinity...", self.set_affinity)
-        affinity.set_sensitive(bool(procs) and actions.get_affinity(procs[0].pid) is not None)
+        affinity.set_sensitive(bool(procs) and machine.current.actions.get_affinity(procs[0].pid) is not None)
 
         sig = Gtk.MenuItem(label="Send _Signal", use_underline=True)
         sig_menu = Gtk.Menu()
-        for label, signum, tip in actions.SIGNALS:
+        for label, signum, tip in machine.current.actions.SIGNALS:
             item = Gtk.MenuItem(label=f"{label}  ({signum.name})")
             item.set_tooltip_text(tip)
             item.connect("activate", self._on_signal, signum)
@@ -605,11 +605,11 @@ class ProcessTab(Gtk.Box):
         menu.append(sig)
 
         menu.append(Gtk.SeparatorMenuItem())
-        add("Open _File Location", lambda: self._report(actions.open_location(procs[0].pid)),
-            not many)
+        add("Open _File Location", lambda: self._report(machine.current.actions.open_location(procs[0].pid)),
+            not many and not machine.current.remote)
         add("_Copy Command Line", self._copy_cmdline)
         add("Copy _Rows", lambda: self._report_count(self.copy_rows(True)))
-        add("P_roperties", self.show_properties, not many)
+        add("P_roperties", self.show_properties, not many and not machine.current.remote)
 
         menu.show_all()
         if event is not None:
@@ -623,7 +623,7 @@ class ProcessTab(Gtk.Box):
         pids = self.selected_pids()
         if not pids:
             return
-        errors = actions.set_nice(pids, value)
+        errors = machine.current.actions.set_nice(pids, value)
         if errors and value < 0:
             errors.append("Raising priority normally requires root; try "
                           "running Tanks Manager with pkexec.")
@@ -631,7 +631,7 @@ class ProcessTab(Gtk.Box):
 
     def _on_signal(self, _item, signum):
         pids = self.selected_pids()
-        self._report(actions.send_signal(pids, signum),
+        self._report(machine.current.actions.send_signal(pids, signum),
                      f"Sent {signum.name} to {len(pids)} process(es).")
 
     def _copy_cmdline(self):
@@ -766,7 +766,7 @@ class ProcessTab(Gtk.Box):
                 f"{names} will be asked to quit (SIGTERM). Unsaved data in "
                 f"{'it' if len(procs) == 1 else 'them'} will be lost."):
             return
-        self._report(actions.end_task([p.pid for p in procs]),
+        self._report(machine.current.actions.end_task([p.pid for p in procs]),
                      f"Terminated {len(procs)} process(es).")
 
     def end_tree(self):
@@ -777,7 +777,7 @@ class ProcessTab(Gtk.Box):
                              "The selected processes and every child they "
                              "started will be asked to quit."):
             return
-        self._report(actions.end_tree([p.pid for p in procs]),
+        self._report(machine.current.actions.end_tree([p.pid for p in procs]),
                      "Process tree terminated.")
 
     def set_affinity(self):
@@ -788,13 +788,13 @@ class ProcessTab(Gtk.Box):
         dialog = AffinityDialog(self.window, procs[0])
         cpus = dialog.run_and_get()
         if cpus is not None:
-            self._report(actions.set_affinity([p.pid for p in procs], cpus),
+            self._report(machine.current.actions.set_affinity([p.pid for p in procs], cpus),
                          f"Affinity set to {len(cpus)} CPU(s).")
 
     def show_properties(self):
         from .dialogs import PropertiesDialog
         procs = self.selected_procs()
-        if not procs:
+        if not procs or machine.current.remote:  # it reads /proc of this machine
             return
         PropertiesDialog(self.window, procs[0].pid).show_all()
 

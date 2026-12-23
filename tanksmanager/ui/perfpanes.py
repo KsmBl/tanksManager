@@ -12,10 +12,8 @@ from gi.repository import Gtk, Pango, GLib  # noqa: E402
 
 from .graph import (HistoryGraph, Meter, MeterGrid, CoreGrid,
                     XP_GREEN, XP_RED, XP_YELLOW)
-from ..backend import cpufeatures
+from ..backend import cpufeatures, machine
 from ..backend.gpu import engine_sort_key
-from ..backend.memmodules import read_memory_hardware
-from ..backend.sampler import ECORES, NPROC, NPROC_PHYS
 from ..backend.units import bytes_h, bits_rate, duration, rate
 
 CPU_SPLIT_COLOURS = [XP_RED, XP_GREEN]
@@ -163,7 +161,7 @@ class CpuPane(Pane):
         self.cfg = cfg
         classic = bool(cfg["classic_graphs"])
 
-        self.meters = MeterGrid(NPROC, classic=classic, efficient=ECORES)
+        self.meters = MeterGrid(machine.current.nproc, classic=classic, efficient=machine.current.ecores)
         self.total_label = Gtk.Label(label="Total 0 %", xalign=0.5)
         self.total_label.get_style_context().add_class("dim-label")
         meter_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
@@ -171,7 +169,7 @@ class CpuPane(Pane):
         meter_box.pack_start(self.total_label, False, False, 0)
 
         self.history = HistoryGraph(capacity=520, height=150, classic=classic)
-        self.cores = CoreGrid(NPROC, classic=classic, efficient=ECORES)
+        self.cores = CoreGrid(machine.current.nproc, classic=classic, efficient=machine.current.ecores)
         self.view = Gtk.Stack()
         self.view.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.view.add_named(self.history, "single")
@@ -197,7 +195,7 @@ class CpuPane(Pane):
     def _features():
         """What the CPU supports. It never changes, so it is read once here
         rather than carried in every snapshot."""
-        raw = cpufeatures.read_flags()
+        raw = machine.current.cpu_flags()
         grid = Gtk.Grid(row_spacing=4, column_spacing=12)
         rows = cpufeatures.describe(raw)
         for row, (caption, text) in enumerate(rows.items()):
@@ -254,7 +252,7 @@ class CpuPane(Pane):
 
         self.processor.set("Model", s.cpu_model)
         self.processor.labels["Model"].set_tooltip_text(s.cpu_model)
-        self.processor.set("Cores", f"{NPROC_PHYS} physical / {NPROC} logical")
+        self.processor.set("Cores", f"{machine.current.nproc_phys} physical / {machine.current.nproc} logical")
         self.processor.set("Frequency",
                            f"{s.cpu_freq:.0f} MHz" if s.cpu_freq else "-")
         self.processor.set("Load average",
@@ -332,7 +330,7 @@ class MemoryPane(Pane):
     def _fill_modules(self):
         """The installed modules never change while the machine is up, so
         they are read once."""
-        hw = read_memory_hardware()
+        hw = machine.current.memory_hardware()
         if hw is None:
             return                          # the frame keeps its dashes
         self.modules.set("Type", hw.type or "-")

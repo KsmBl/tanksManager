@@ -9,9 +9,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib  # noqa: E402
 
 from .. import APP_ID, APP_NAME
-from ..backend import actions
+from ..backend import machine
 from ..backend.config import update_interval
-from ..backend.sampler import Sampler
 from ..backend.units import bytes_h
 from . import dialogs
 from .applications import ApplicationsTab
@@ -30,7 +29,8 @@ statusbar label { padding: 0 2px; }
 
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, application, cfg):
-        super().__init__(application=application, title=APP_NAME)
+        title = (f"{APP_NAME} - {machine.current.name}" if machine.current.remote else APP_NAME)
+        super().__init__(application=application, title=title)
         self.cfg = cfg
         self._last = None
         self._status_reset = 0
@@ -83,7 +83,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
         self.proc_tab.connect("status-message", lambda _t, msg: self.set_status(msg))
 
-        self.sampler = Sampler(self._deliver, update_interval(cfg["update_speed"]))
+        self.sampler = machine.current.sampler(self._deliver,
+                                               update_interval(cfg["update_speed"]))
         self.proc_tab.sync_sampler()        # the tab was built before the worker
         self.sampler.start()
 
@@ -93,6 +94,15 @@ class MainWindow(Gtk.ApplicationWindow):
 
         index = min(max(0, int(cfg["tab"])), len(pages) - 1)
         root.show_all()
+        if machine.current.remote:
+            # windows, users and services of this machine: not the one shown
+            for local in (self.apps_tab, self.users_tab, self.services_tab):
+                local.set_no_show_all(True)
+                local.hide()
+            if index not in (1, 2):
+                index = 1
+            machine.current.on_lost = lambda: GLib.idle_add(
+                self.set_status, f"The connection to {machine.current.name} was lost")
         self._fit_content()
         self.show_all()
         self.notebook.set_current_page(index)
@@ -388,7 +398,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if result is None:
             return
         command, as_shell = result
-        errors = actions.run_new_task(command, as_shell)
+        errors = machine.current.actions.run_new_task(command, as_shell)
         self.set_status(errors[0] if errors else f"Started {command}.")
 
     def set_tank_mode(self, enabled):
