@@ -363,6 +363,7 @@ src/
     ├── perfpanes.rs       one detail pane per card
     ├── tankmode.rs        Tank Mode: shells, craters and fire
     └── processes.rs …     the tabs
+bench/compare.py           speed and memory next to the Python version
 ```
 
 Sampling runs on a worker thread and hands immutable snapshots to the GTK main
@@ -387,6 +388,23 @@ round in Tank Mode and shuts down again — it is what catches the
 construction-order mistakes a parser test never could. It has to be on screen
 to be drawn. All of them run in CI, along with clippy and validation of the
 desktop entry and AppStream data.
+
+## Speed, next to the Python version
+
+`python3 bench/compare.py` runs this version and the Python one it replaced in
+turns, at full speed and held to a quarter of one core. Medians on an
+i7-13850HX with 658 processes, while it was busy with other work:
+
+| | Python | Rust | Python, slow | Rust, slow |
+| --- | ---: | ---: | ---: | ---: |
+| Window opens | 0.80 s | 0.41 s | 2.29 s | 1.17 s |
+| CPU time per sample | 139 ms | 27 ms | 211 ms | 36 ms |
+| Samples per second on Ultra (10) | 6.2 | 9.8 | 1.2 | 6.1 |
+| CPU with Processes open, of one core | 20 % | 11 % | 25 % (all it gets) | 11 % |
+| Memory of its own, window open | 52 MiB | 38 MiB | 43 MiB | 28 MiB |
+| Memory, `--serve` | 35 MiB | 8 MiB | 35 MiB | 8 MiB |
+
+Most of what a window needs is GTK, which both versions share.
 
 ## Licence
 

@@ -2,6 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use gtk::glib::clone;
@@ -45,7 +47,8 @@ pub const TAB_NAMES: [&str; 5] = [
 const STATUS_TIME: Duration = Duration::from_secs(6);
 
 enum Event {
-    Snapshot(Box<Snapshot>),
+    /// And what tells the sender, by being dropped, that it was dealt with.
+    Snapshot(Box<Snapshot>, mpsc::Sender<()>),
     Lost,
 }
 
@@ -137,8 +140,26 @@ impl MainWindow {
                 let _ = tx.send_blocking(Event::Lost);
             }));
         }
+        // On a slow computer samples must not pile up in front of a window
+        // that is still busy with the last one. The sampler waits for it. The
+        // thread that reads from another machine cannot, with answers coming
+        // in behind the samples, so there the ones in between are left out.
+        let waits = !machine.is_remote();
+        let handled = std::sync::Mutex::new(None::<mpsc::Receiver<()>>);
         let deliver = Box::new(move |snapshot| {
-            let _ = tx.send_blocking(Event::Snapshot(Box::new(snapshot)));
+            let mut handled = handled.lock().unwrap_or_else(PoisonError::into_inner);
+            let busy = |last: &mpsc::Receiver<()>| last.try_recv() == Err(TryRecvError::Empty);
+            if handled.as_ref().is_some_and(busy) {
+                return;
+            }
+            let (pending, last) = mpsc::channel();
+            let _ = tx.send_blocking(Event::Snapshot(Box::new(snapshot), pending));
+            if waits {
+                // Nothing is ever sent: this ends when `pending` is dropped.
+                let _ = last.recv();
+            } else {
+                *handled = Some(last);
+            }
         });
         let feed = Feed::start(&machine, deliver, update_interval(&speed));
         feed.set_paused(speed == "paused");
@@ -224,7 +245,7 @@ impl MainWindow {
             while let Ok(event) = rx.recv().await {
                 let Some(window) = weak.upgrade() else { break };
                 match event {
-                    Event::Snapshot(snapshot) => window.on_snapshot(*snapshot),
+                    Event::Snapshot(snapshot, _pending) => window.on_snapshot(*snapshot),
                     Event::Lost => window.set_status(&format!(
                         "The connection to {} was lost",
                         window.ctx.machine.name()
