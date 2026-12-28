@@ -83,7 +83,9 @@ cargo build --release && sudo ./install.sh /usr/local
 
 `install.sh` also puts the icon, the desktop entry and the AppStream metadata
 where your desktop expects to find them. `cargo install --path .` works too, but
-installs the program alone.
+installs the program alone. Coming from the Python version, run `./install.sh`
+with the same prefix as before: it takes the old one's place and keeps your
+settings. `./uninstall.sh` removes either.
 
 ### Another machine
 
@@ -96,8 +98,8 @@ Ending processes, signals, priority and affinity act on that machine, with the
 rights of the user you log in as. Applications, Users, Services, Properties,
 Open File Location and New Task are only available for the machine you are
 sitting at. The machine at the other end may still run the Python version, and
-the other way round. A remote window keeps its settings in `remote.json`, apart from
-the normal window's.
+the other way round. A remote window keeps its settings in `remote.json`, apart
+from the normal window's.
 
 ## Tabs
 
@@ -211,8 +213,9 @@ which one answered:
 
 1. `device/gpu_busy_percent` — amdgpu exposes it directly, no root needed
 2. **DRM `fdinfo`** — i915, xe, amdgpu, panfrost and friends publish per-engine
-   busy nanoseconds for every open client; a full scan of `/proc` runs at most
-   twice a second, or on every sample while the GPU column is shown
+   busy nanoseconds for every open client. They are read at most twice a second,
+   or on every sample while the GPU column is shown, and `/proc` is searched for
+   new clients every three seconds
 3. `nvidia-smi` — the proprietary stack
 
 The fdinfo route can only read processes this user is allowed to inspect, which
@@ -348,6 +351,8 @@ src/
 │   ├── properties.rs      everything about one process
 │   ├── drives.rs          per-physical-drive statistics
 │   ├── gpu.rs             GPU utilisation (sysfs, DRM fdinfo, nvidia-smi)
+│   ├── memmodules.rs      what the memory modules are
+│   ├── cpufeatures.rs     what the CPU can do
 │   ├── services.rs        systemd
 │   ├── machine.rs         the machine the window shows, this one or another
 │   ├── remote.rs          --serve, and the window's end of --remote
