@@ -21,14 +21,24 @@ green total.
 
 Physical memory, swap and zram each get their own meter and history. Swap is
 stacked by where the pages actually go, so drive-backed and zram-backed swap
-are never confused for each other.
+are never confused for each other. Point at any history graph and a line and a
+popup say what the reading was there, and how long ago.
 
 ![Performance tab, Memory card](screenshots/performance-memory.png)
+
+The computer in the picture has no zram, so its zram figures are made up.
+
+### Performance — GPU
+
+One graph per engine, and the memory in use, for every graphics card.
+
+![Performance tab, GPU card](screenshots/performance-gpu.png)
 
 ### Processes
 
 Live filter, optional process tree, selectable columns, priorities, signals,
-CPU affinity and a full properties window.
+CPU affinity and a full properties window. Select several rows and the status
+bar adds up their CPU and memory.
 
 ![Processes tab](screenshots/processes.png)
 
