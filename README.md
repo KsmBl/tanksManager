@@ -3,7 +3,7 @@
 A task manager for Linux desktops, shaped like the Windows XP / Windows 7
 Task Manager but with the features and usability of a modern one.
 
-Built with **GTK 3 + PyGObject**, the same toolkit as Thunar, so it uses your
+Written in **Rust** with **GTK 3**, the same toolkit as Thunar, so it uses your
 GTK theme, your icon theme and your font settings with nothing hardcoded — it
 looks native next to the rest of your desktop on every machine you put it on.
 
@@ -58,13 +58,14 @@ landed on the right.
 
 ## Requirements
 
-| Distro | Packages |
-| --- | --- |
-| Arch | `python-gobject gtk3 python-psutil` |
-| Debian/Ubuntu | `python3-gi gir1.2-gtk-3.0 python3-psutil` |
-| Fedora | `python3-gobject gtk3 python3-psutil` |
+| Distro | To build | To run |
+| --- | --- | --- |
+| Arch | `rust gtk3 pkgconf` | `gtk3` |
+| Debian/Ubuntu | `cargo libgtk-3-dev pkg-config` | `libgtk-3-0` |
+| Fedora | `cargo gtk3-devel pkgconf` | `gtk3` |
 
-Python 3.10 or newer.
+Rust 1.87 or newer. Where the distribution's is older, use
+[rustup](https://rustup.rs).
 
 Optional: `systemctl` for the Services tab, `wmctrl` for the Applications tab
 on X11 window managers other than i3.
@@ -72,23 +73,19 @@ on X11 window managers other than i3.
 ## Running
 
 ```sh
-./run.sh                    # straight from the source tree
+./run.sh                    # build and run straight from the source tree
 ./run.sh --tab performance  # applications, processes, performance, users, services
 ./run.sh --tank-mode        # arm Tank Mode for this session
 ./run.sh --remote HOST      # show another machine, over ssh
 ./install.sh                # install into ~/.local (no root needed)
-sudo ./install.sh /usr/local
+cargo build --release && sudo ./install.sh /usr/local
 ```
 
 `install.sh` also puts the icon, the desktop entry and the AppStream metadata
-where your desktop expects to find them. There is a `pyproject.toml` as well,
-so `pip install .` works — but install PyGObject from your package manager
-first, because pip would otherwise try to build it against GTK headers most
-systems do not have:
-
-```sh
-pip install --user .        # after python-gobject is installed system-wide
-```
+where your desktop expects to find them. `cargo install --path .` works too, but
+installs the program alone. Coming from the Python version, run `./install.sh`
+with the same prefix as before: it takes the old one's place and keeps your
+settings. `./uninstall.sh` removes either.
 
 ### Another machine
 
@@ -100,8 +97,9 @@ in without asking for a password. `--serve` needs no display.
 Ending processes, signals, priority and affinity act on that machine, with the
 rights of the user you log in as. Applications, Users, Services, Properties,
 Open File Location and New Task are only available for the machine you are
-sitting at. A remote window keeps its settings in `remote.json`, apart from
-the normal window's.
+sitting at. The machine at the other end may still run the Python version, and
+the other way round. A remote window keeps its settings in `remote.json`, apart
+from the normal window's.
 
 ## Tabs
 
@@ -215,8 +213,9 @@ which one answered:
 
 1. `device/gpu_busy_percent` — amdgpu exposes it directly, no root needed
 2. **DRM `fdinfo`** — i915, xe, amdgpu, panfrost and friends publish per-engine
-   busy nanoseconds for every open client; a full scan of `/proc` costs about
-   7 ms, so it runs on every sample
+   busy nanoseconds for every open client. They are read at most twice a second,
+   or on every sample while the GPU column is shown, and `/proc` is searched for
+   new clients every three seconds
 3. `nvidia-smi` — the proprietary stack
 
 The fdinfo route can only read processes this user is allowed to inspect, which
@@ -292,20 +291,20 @@ always themed; only the graph plates are deliberately retro.
 `View ▸ Update Speed` offers **Ultra**, High, Normal, Low and Paused —
 ten, two, one and a quarter samples a second, and nothing at all.
 
-Ultra reads every process ten times a second, which costs about half of one
-core on a machine with 300 processes, and shrinks what a graph covers to
-under a minute. It is there for watching something short and sharp, not for
-leaving on.
+Ultra reads every process ten times a second, which takes about a tenth of one
+core on a machine with 700 processes, drawing not included, and shrinks what a
+graph covers to under a minute. It is there for watching something short and
+sharp, not for leaving on.
 
 Two things had to change to make it real:
 
 * **The two expensive readings now keep their own pace.** Reading every hwmon
-  sensor takes about 39 ms and the walk of `/proc/*/fdinfo` the GPU needs
-  where no driver counter exists takes about 22 ms — together, more than an
-  Ultra tick has to spend. Neither moves meaningfully in a tenth of a second,
-  so temperatures refresh every two seconds and the GPU scan twice a second,
-  never both on the same tick. A system pass went from 69 ms to 3 ms, which
-  every speed benefits from.
+  sensor and the walk of `/proc/*/fdinfo` the GPU needs where no driver
+  counter exists cost more than everything else together, and neither moves
+  meaningfully in a tenth of a second. So temperatures refresh every two
+  seconds and the GPU scan twice a second, never both on the same tick. Only
+  the CPU's own sensors are read, and only the descriptors that are a GPU;
+  a program that starts using one is noticed within three seconds.
 * **The worker waits out what is left of the interval**, not the whole of it.
   It used to sample and *then* wait the full period, so every speed ran slow:
   High was 1.80 Hz rather than 2, and Ultra managed 6.8 Hz rather than 10.
@@ -341,31 +340,37 @@ Two things had to change to make it real:
 ## Layout
 
 ```
-tanksmanager/
-├── app.py                 GtkApplication, command line
+src/
+├── app.rs                 GtkApplication, command line
 ├── backend/               everything that touches /proc, no GTK
-│   ├── sampler.py         worker thread, process and system snapshots
-│   ├── actions.py         kill, nice, affinity, run
-│   ├── drives.py          per-physical-drive statistics
-│   ├── gpu.py             GPU utilisation (sysfs, DRM fdinfo, nvidia-smi)
-│   ├── services.py        systemd
-│   ├── machine.py         the machine the window shows, this one or another
-│   ├── remote.py          --serve, and the window's end of --remote
-│   ├── wire.py            snapshots as JSON lines
-│   ├── usage.py           per-application and selection totals
-│   ├── users.py           logind sessions
-│   ├── windows.py         sway/i3, Hyprland, niri and wmctrl window lists
-│   ├── icons.py           .desktop -> icon theme lookups
-│   ├── units.py           human formatting
-│   └── config.py          ~/.config/tanksmanager/config.json
+│   ├── sampler.rs         worker thread that takes the snapshots
+│   ├── procs.rs           the process list
+│   ├── system.rs          CPU, memory, swap, network, temperatures
+│   ├── model.rs           the snapshots, and their form as JSON lines
+│   ├── actions.rs         kill, nice, affinity, run
+│   ├── properties.rs      everything about one process
+│   ├── drives.rs          per-physical-drive statistics
+│   ├── gpu.rs             GPU utilisation (sysfs, DRM fdinfo, nvidia-smi)
+│   ├── memmodules.rs      what the memory modules are
+│   ├── cpufeatures.rs     what the CPU can do
+│   ├── services.rs        systemd
+│   ├── machine.rs         the machine the window shows, this one or another
+│   ├── remote.rs          --serve, and the window's end of --remote
+│   ├── usage.rs           per-application and selection totals
+│   ├── users.rs           logind sessions
+│   ├── windows.rs         sway/i3, Hyprland, niri and wmctrl window lists
+│   ├── icons.rs           .desktop -> icon name lookups
+│   ├── units.rs           human formatting
+│   └── config.rs          ~/.config/tanksmanager/config.json
 └── ui/                    one module per tab
-    ├── window.py          menu bar, notebook, status bar
-    ├── graph.py           Cairo graphs and meters
-    ├── table.py           keyed list view shared by the table tabs
-    ├── perfcards.py       the Performance card strip
-    ├── perfpanes.py       one detail pane per card
-    ├── tankmode.py        Tank Mode: shells, craters and fire
-    └── processes.py …     the tabs
+    ├── window.rs          menu bar, notebook, status bar
+    ├── graph.rs           Cairo graphs and meters
+    ├── table.rs           what the list views share
+    ├── perfcards.rs       the Performance card strip
+    ├── perfpanes.rs       one detail pane per card
+    ├── tankmode.rs        Tank Mode: shells, craters and fire
+    └── processes.rs …     the tabs
+bench/compare.py           speed and memory next to the Python version
 ```
 
 Sampling runs on a worker thread and hands immutable snapshots to the GTK main
@@ -376,18 +381,37 @@ once-a-second refresh.
 ## Tests
 
 ```sh
-pip install pytest
-python -m pytest             # parser tests: no GTK, no display, no hardware
-python tests/smoke_gui.py    # builds the real window; needs a display
+cargo test                                  # no display, no special hardware
+cargo test --test smoke_gui                 # builds the real window; needs a display
+cargo test --test smoke_gui -- --remote     # the same, through --serve on a pipe
 ```
 
 The parser tests point the sysfs and procfs readers at fake directory trees
 built in a temp directory, so swap layouts, zram configurations, cgroup
 formats, drive hotplug and DRM fdinfo counters can all be tested on a machine
-that has none of them. `smoke_gui.py` builds the whole window, visits every
-tab, fires a round in Tank Mode and shuts down again — it is what catches the
-construction-order mistakes a parser test never could. Both run in CI, along
-with a wheel build and validation of the desktop entry and AppStream data.
+that has none of them. `smoke_gui` builds the whole window, visits every tab,
+manages and ends a process of its own through the menu and the dialogs, fires a
+round in Tank Mode and shuts down again — it is what catches the
+construction-order mistakes a parser test never could. It has to be on screen
+to be drawn. All of them run in CI, along with clippy and validation of the
+desktop entry and AppStream data.
+
+## Speed, next to the Python version
+
+`python3 bench/compare.py` runs this version and the Python one it replaced in
+turns, at full speed and held to a quarter of one core. Medians on an
+i7-13850HX with 807 processes, while it was busy with other work:
+
+| | Python | Rust | Python, slow | Rust, slow |
+| --- | ---: | ---: | ---: | ---: |
+| Window opens | 0.97 s | 0.60 s | 2.56 s | 1.50 s |
+| CPU time per sample | 81 ms | 14 ms | 268 ms | 15 ms |
+| Samples per second on Ultra (10) | 8.0 | 10.0 | 0.9 | 9.5 |
+| CPU with Processes open, of one core | 24 % | 7 % | 24 % | 7 % |
+| Memory of its own, window open | 54 MiB | 41 MiB | 52 MiB | 34 MiB |
+| Memory, `--serve` | 37 MiB | 9 MiB | 36 MiB | 8 MiB |
+
+Most of what a window needs is GTK, which both versions share.
 
 ## Licence
 

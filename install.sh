@@ -7,36 +7,31 @@ set -e
 
 PREFIX="${1:-$HOME/.local}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
-LIB="$PREFIX/share/tanksmanager"
+BIN="$SRC/target/release/tanksmanager"
+
+# Under sudo there is often no cargo, and files root builds are in the way
+# afterwards: a build that is already there is used as it is.
+if [ "$(id -u)" -ne 0 ] || [ ! -x "$BIN" ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "cargo was not found. Install Rust and the GTK 3 headers first:" >&2
+        echo "  Arch:   sudo pacman -S rust gtk3 pkgconf" >&2
+        echo "  Debian: sudo apt install cargo libgtk-3-dev pkg-config" >&2
+        echo "  Fedora: sudo dnf install cargo gtk3-devel pkgconf" >&2
+        echo "For a system wide install, run 'cargo build --release' as yourself" >&2
+        echo "and then this script with sudo." >&2
+        exit 1
+    fi
+    cargo build --release --locked --manifest-path "$SRC/Cargo.toml"
+fi
 
 echo "Installing to $PREFIX"
 
-python3 - <<'PY'
-import sys
-try:
-    import gi
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk  # noqa: F401
-    import psutil  # noqa: F401
-except Exception as exc:
-    sys.exit(f"Missing dependency: {exc}\n"
-             "Arch:   sudo pacman -S python-gobject gtk3 python-psutil\n"
-             "Debian: sudo apt install python3-gi gir1.2-gtk-3.0 python3-psutil\n"
-             "Fedora: sudo dnf install python3-gobject gtk3 python3-psutil")
-PY
-
 ICONS="$PREFIX/share/icons/hicolor/scalable/apps"
-install -d "$LIB" "$PREFIX/bin" "$PREFIX/share/applications" \
+install -d "$PREFIX/bin" "$PREFIX/share/applications" \
            "$PREFIX/share/metainfo" "$ICONS"
-rm -rf "$LIB/tanksmanager"
-cp -r "$SRC/tanksmanager" "$LIB/tanksmanager"
-find "$LIB" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-
-cat > "$PREFIX/bin/tanksmanager" <<LAUNCHER
-#!/bin/sh
-exec python3 -c "import sys; sys.path.insert(0, '$LIB'); from tanksmanager.app import main; sys.exit(main())" "\$@"
-LAUNCHER
-chmod +x "$PREFIX/bin/tanksmanager"
+# What the Python version left behind.
+rm -rf "$PREFIX/share/tanksmanager"
+install -m 755 "$BIN" "$PREFIX/bin/tanksmanager"
 
 sed "s|^Exec=tanksmanager|Exec=$PREFIX/bin/tanksmanager|" \
     "$SRC/data/de.synthelicz.TanksManager.desktop" \

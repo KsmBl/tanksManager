@@ -1,0 +1,32 @@
+[package]
+name = "tanksmanager"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.87"
+description = "A Windows XP/7 style task manager for Linux desktops, built with GTK 3"
+license = "GPL-3.0-or-later"
+authors = ["KsmBL"]
+repository = "https://github.com/KsmBl/tanksManager"
+readme = "README.md"
+keywords = ["task-manager", "system-monitor", "gtk", "linux"]
+categories = ["command-line-utilities"]
+exclude = ["screenshots/"]
+
+[dependencies]
+async-channel = "2"
+gtk = { version = "0.18", features = ["v3_24"] }
+libc = "0.2"
+pangocairo = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Needs a display and starts a real window, so it only runs when asked for:
+#     cargo test --test smoke_gui
+[[test]]
+name = "smoke_gui"
+harness = false
+test = false
