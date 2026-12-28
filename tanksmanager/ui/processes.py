@@ -9,6 +9,7 @@ filter, a process tree, per-process I/O, signals and affinity.
 from __future__ import annotations
 
 import csv
+import threading
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -599,7 +600,11 @@ class ProcessTab(Gtk.Box):
         menu.append(prio)
 
         affinity = add("Set _Affinity...", self.set_affinity)
-        affinity.set_sensitive(bool(procs) and machine.current.actions.get_affinity(procs[0].pid) is not None)
+        # Another machine is only asked once the item is chosen: a menu must
+        # not wait for a network to open.
+        affinity.set_sensitive(bool(procs) and (
+            machine.current.remote
+            or machine.current.actions.get_affinity(procs[0].pid) is not None))
 
         sig = Gtk.MenuItem(label="Send _Signal", use_underline=True)
         sig_menu = Gtk.Menu()
@@ -631,16 +636,19 @@ class ProcessTab(Gtk.Box):
         pids = self.selected_pids()
         if not pids:
             return
-        errors = machine.current.actions.set_nice(pids, value)
-        if errors and value < 0:
-            errors.append("Raising priority normally requires root; try "
-                          "running Tanks Manager with pkexec.")
-        self._report(errors, f"Priority set to {value:+d} for {len(pids)} process(es).")
+
+        def done(errors):
+            if errors and value < 0:
+                errors.append("Raising priority normally requires root; try "
+                              "running Tanks Manager with pkexec.")
+            self._report(errors, f"Priority set to {value:+d} for {len(pids)} process(es).")
+
+        self._ask(lambda: machine.current.actions.set_nice(pids, value), done)
 
     def _on_signal(self, _item, signum):
         pids = self.selected_pids()
-        self._report(machine.current.actions.send_signal(pids, signum),
-                     f"Sent {signum.name} to {len(pids)} process(es).")
+        self._act(lambda: machine.current.actions.send_signal(pids, signum),
+                  f"Sent {signum.name} to {len(pids)} process(es).")
 
     def _copy_cmdline(self):
         procs = self.selected_procs()
@@ -740,6 +748,24 @@ class ProcessTab(Gtk.Box):
         self.emit("status-message", "Command line copied to the clipboard.")
 
     # -- operations ---------------------------------------------------------
+    def _ask(self, question, done):
+        """Hand the machine's answer to `done`. This machine answers at once;
+        another one may take seconds, so it is waited for off the main loop
+        and the window stays alive meanwhile."""
+        if not machine.current.remote:
+            done(question())
+            return
+
+        def deliver(answer):
+            done(answer)
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=lambda: GLib.idle_add(deliver, question()),
+                         daemon=True, name="ask").start()
+
+    def _act(self, action, success):
+        self._ask(action, lambda errors: self._report(errors, success))
+
     def _confirm(self, procs, title, body):
         if not self.cfg["confirm_kill"]:
             return True
@@ -773,8 +799,8 @@ class ProcessTab(Gtk.Box):
                 f"{names} will be asked to quit (SIGTERM). Unsaved data in "
                 f"{'it' if len(procs) == 1 else 'them'} will be lost."):
             return
-        self._report(machine.current.actions.end_task([p.pid for p in procs]),
-                     f"Terminated {len(procs)} process(es).")
+        self._act(lambda: machine.current.actions.end_task([p.pid for p in procs]),
+                  f"Terminated {len(procs)} process(es).")
 
     def end_tree(self):
         procs = self.selected_procs()
@@ -784,19 +810,26 @@ class ProcessTab(Gtk.Box):
                              "The selected processes and every child they "
                              "started will be asked to quit."):
             return
-        self._report(machine.current.actions.end_tree([p.pid for p in procs]),
-                     "Process tree terminated.")
+        self._act(lambda: machine.current.actions.end_tree([p.pid for p in procs]),
+                  "Process tree terminated.")
 
     def set_affinity(self):
         from .dialogs import AffinityDialog
         procs = self.selected_procs()
         if not procs:
             return
-        dialog = AffinityDialog(self.window, procs[0])
-        cpus = dialog.run_and_get()
-        if cpus is not None:
-            self._report(machine.current.actions.set_affinity([p.pid for p in procs], cpus),
-                         f"Affinity set to {len(cpus)} CPU(s).")
+
+        def choose(allowed):
+            if allowed is None:
+                self._report([f"Could not read the affinity of {procs[0].name}."])
+                return
+            cpus = AffinityDialog(self.window, procs[0], allowed).run_and_get()
+            if cpus is not None:
+                self._act(lambda: machine.current.actions.set_affinity(
+                              [p.pid for p in procs], cpus),
+                          f"Affinity set to {len(cpus)} CPU(s).")
+
+        self._ask(lambda: machine.current.actions.get_affinity(procs[0].pid), choose)
 
     def show_properties(self):
         from .dialogs import PropertiesDialog

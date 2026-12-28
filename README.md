@@ -75,6 +75,7 @@ on X11 window managers other than i3.
 ./run.sh                    # straight from the source tree
 ./run.sh --tab performance  # applications, processes, performance, users, services
 ./run.sh --tank-mode        # arm Tank Mode for this session
+./run.sh --remote HOST      # show another machine, over ssh
 ./install.sh                # install into ~/.local (no root needed)
 sudo ./install.sh /usr/local
 ```
@@ -88,6 +89,19 @@ systems do not have:
 ```sh
 pip install --user .        # after python-gobject is installed system-wide
 ```
+
+### Another machine
+
+`tanksmanager --remote HOST` shows the processes and performance of another
+machine in a window of its own. It runs `ssh HOST tanksmanager --serve`, so
+Tanks Manager has to be installed there and on the `PATH`, and ssh has to log
+in without asking for a password. `--serve` needs no display.
+
+Ending processes, signals, priority and affinity act on that machine, with the
+rights of the user you log in as. Applications, Users, Services, Properties,
+Open File Location and New Task are only available for the machine you are
+sitting at. A remote window keeps its settings in `remote.json`, apart from
+the normal window's.
 
 ## Tabs
 
@@ -335,6 +349,9 @@ tanksmanager/
 │   ├── drives.py          per-physical-drive statistics
 │   ├── gpu.py             GPU utilisation (sysfs, DRM fdinfo, nvidia-smi)
 │   ├── services.py        systemd
+│   ├── machine.py         the machine the window shows, this one or another
+│   ├── remote.py          --serve, and the window's end of --remote
+│   ├── wire.py            snapshots as JSON lines
 │   ├── usage.py           per-application and selection totals
 │   ├── users.py           logind sessions
 │   ├── windows.py         sway/i3, Hyprland, niri and wmctrl window lists

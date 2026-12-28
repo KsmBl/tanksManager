@@ -52,6 +52,32 @@ def _record(exc_type, exc, tb):
 sys.excepthook = _record
 
 
+def check_applications(window, pump):
+    """The Applications tab, with windows this machine need not have."""
+    from tanksmanager.backend.windows import Backend, WindowInfo
+
+    class FakeBackend(Backend):
+        available = True
+
+        def list_windows(self):
+            return [WindowInfo(str(i), f"Window {i}", os.getpid(),
+                               "fake", "1", False, False, False)
+                    for i in range(2)]
+
+    apps = window.apps_tab
+    apps.backend = FakeBackend()
+    window.notebook.set_current_page(0)
+    pump()
+    apps.table.view.get_selection().select_all()
+    pump()
+    count, _cpu, rss = apps.selection_usage()
+    assert count == 2 and rss > 0
+    assert apps.table.selected_values(4) == [rss, rss], (
+        "two windows of one process were counted twice")
+    assert window.status_selection.get_text().startswith(
+        "2 windows selected:")
+
+
 def main():
     app = Gtk.Application(application_id="de.synthelicz.TanksManagerSmoke")
 
@@ -80,6 +106,17 @@ def main():
                     assert machine.current.name in window.get_title()
                     assert window._last is not None, "no snapshot came from the serving end"
                     assert window._last.procs, "the snapshot from the serving end has no processes"
+                    assert not window.new_task_item.get_sensitive()
+
+                    # A slow answer must not hold up the window.
+                    answers = []
+                    asked = time.monotonic()
+                    window.proc_tab._ask(lambda: time.sleep(0.5) or [], answers.append)
+                    assert time.monotonic() - asked < 0.3, "the window waited"
+                    while not answers and time.monotonic() - asked < 5:
+                        Gtk.main_iteration_do(False)
+                        time.sleep(0.01)
+                    assert answers == [[]], "the answer never arrived"
 
                 # A snapshot has to survive the trip through the UI.
                 window.sampler.refresh_now()
@@ -106,29 +143,8 @@ def main():
                 pump()
                 assert not window.selection_box.get_visible()
 
-                # The Applications tab, with windows this machine need not have.
-                from tanksmanager.backend.windows import Backend, WindowInfo
-
-                class FakeBackend(Backend):
-                    available = True
-
-                    def list_windows(self):
-                        return [WindowInfo(str(i), f"Window {i}", os.getpid(),
-                                           "fake", "1", False, False, False)
-                                for i in range(2)]
-
-                apps = window.apps_tab
-                apps.backend = FakeBackend()
-                window.notebook.set_current_page(0)
-                pump()
-                apps.table.view.get_selection().select_all()
-                pump()
-                count, _cpu, rss = apps.selection_usage()
-                assert count == 2 and rss > 0
-                assert apps.table.selected_values(4) == [rss, rss], (
-                    "two windows of one process were counted twice")
-                assert window.status_selection.get_text().startswith(
-                    "2 windows selected:")
+                if not remote:
+                    check_applications(window, pump)
                 window.perf_tab.apply_options()
 
                 # Tank Mode: arm every graph, fire a round through one, and

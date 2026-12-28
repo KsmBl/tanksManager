@@ -183,14 +183,14 @@ class PropertiesDialog(Gtk.Window):
 class AffinityDialog(Gtk.Dialog):
     """Which logical CPUs a process is allowed to run on."""
 
-    def __init__(self, parent, proc):
+    def __init__(self, parent, proc, allowed):
         super().__init__(title=f"Processor affinity - {proc.name}",
                          transient_for=parent, modal=True)
         self.add_button("_Cancel", Gtk.ResponseType.CANCEL)
         self.add_button("_OK", Gtk.ResponseType.OK)
         self.set_default_response(Gtk.ResponseType.OK)
 
-        current = set(machine.current.actions.get_affinity(proc.pid) or range(machine.current.nproc))
+        current = set(allowed)
         area = self.get_content_area()
         area.set_border_width(12)
         area.set_spacing(8)

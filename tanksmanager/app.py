@@ -22,7 +22,7 @@ class TanksManager(Gtk.Application):
             # a window of its own for another machine, next to this machine's
             flags |= Gio.ApplicationFlags.NON_UNIQUE
         super().__init__(application_id=APP_ID, flags=flags)
-        self.cfg = Config()
+        self.cfg = Config(remote=remote)
         self.window = None
         self.add_main_option("tab", ord("t"), GLib.OptionFlags.NONE,
                              GLib.OptionArg.STRING, "Open a tab by name "

@@ -127,6 +127,14 @@ def test_an_action_it_does_not_know_is_refused():
     assert answer["id"] == 1 and "error" in answer
 
 
+def test_a_failed_action_is_answered_under_its_own_id():
+    out = subprocess.run(SERVE, input=b'{"t": "act", "id": 7, "op": "end_task", "args": {}}\n',
+                         capture_output=True, timeout=30)
+    lines = [wire.loads(line) for line in out.stdout.splitlines()]
+    answer = next(m for m in lines if m.get("t") == "res")
+    assert answer["id"] == 7 and answer["error"]
+
+
 def test_a_machine_that_does_not_answer_is_said_so():
     with pytest.raises(remote.RemoteError):
         remote.Remote("nowhere", argv=[sys.executable, "-c", "pass"])

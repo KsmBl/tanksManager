@@ -71,8 +71,12 @@ def serve(inp=None, out=None, interval: float = 1.0) -> int:
     sampler = Sampler(lambda snap: send({"t": "snap", "s": wire.encode(snap)}), interval)
     sampler.start()
     for line in inp:
+        ident = None
         try:
             msg = wire.loads(line)
+            if not isinstance(msg, dict):
+                continue
+            ident = msg.get("id")
             kind = msg.get("t")
             if kind == "interval":
                 sampler.set_interval(max(0.05, float(msg["s"])))
@@ -89,7 +93,7 @@ def serve(inp=None, out=None, interval: float = 1.0) -> int:
                 else:
                     send({"t": "res", "id": msg.get("id"), "r": op(msg.get("args") or {})})
         except (ValueError, KeyError, TypeError) as exc:
-            send({"t": "res", "id": None, "error": str(exc)})
+            send({"t": "res", "id": ident, "error": str(exc) or type(exc).__name__})
     sampler.stop()
     return 0
 

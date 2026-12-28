@@ -66,13 +66,20 @@ def _acceptable(default, value) -> bool:
 
 
 class Config(dict):
-    def __init__(self):
+    def __init__(self, remote=False):
+        """A window showing another machine keeps its settings in a file of
+        its own, so closing it leaves this machine's window as it was. Until
+        that file exists it starts out looking like this machine's."""
         super().__init__(DEFAULTS)
+        self.path = CONFIG_FILE
         self.load()
+        if remote:
+            self.path = os.path.join(CONFIG_DIR, "remote.json")
+            self.load()
 
     def load(self):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+            with open(self.path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
             return
@@ -87,11 +94,11 @@ class Config(dict):
     def save(self):
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
-            tmp = CONFIG_FILE + ".tmp"
+            tmp = self.path + ".tmp"
             keep = {k: v for k, v in self.items() if k not in SESSION_ONLY}
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(keep, fh, indent=2, sort_keys=True)
-            os.replace(tmp, CONFIG_FILE)
+            os.replace(tmp, self.path)
         except OSError:
             pass
 

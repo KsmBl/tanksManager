@@ -139,3 +139,19 @@ def test_saving_is_atomic(config_file):
     assert config_file.exists()
     assert not (config_file.parent / (config_file.name + ".tmp")).exists()
     assert json.loads(config_file.read_text())["update_speed"] == "normal"
+
+
+def test_a_remote_window_does_not_touch_this_machines_settings(config_file):
+    cfg = config.Config()
+    cfg["window"] = [1200, 800]
+    cfg.save()
+    before = config_file.read_text()
+
+    other = config.Config(remote=True)
+    assert other["window"] == [1200, 800]       # starts out alike
+    other["window"] = [640, 480]
+    other["tab"] = 1
+    other.save()
+
+    assert config_file.read_text() == before
+    assert config.Config(remote=True)["window"] == [640, 480]

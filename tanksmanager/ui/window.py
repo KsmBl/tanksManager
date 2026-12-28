@@ -196,7 +196,8 @@ class MainWindow(Gtk.ApplicationWindow):
             return item
 
         file_menu = menu("_File")
-        add(file_menu, "_New Task (Run...)", self.new_task)
+        self.new_task_item = add(file_menu, "_New Task (Run...)", self.new_task)
+        self.new_task_item.set_sensitive(not machine.current.remote)
         file_menu.append(Gtk.SeparatorMenuItem())
         add(file_menu, "_Export Process List...", self.export_processes)
         add(file_menu, "_Copy Process List", self.copy_processes)
@@ -436,6 +437,9 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # -- cross-tab actions --------------------------------------------------
     def new_task(self):
+        if machine.current.remote:          # Ctrl+N gets here past the menu
+            self.set_status("New Task only works for this computer.")
+            return
         dialog = dialogs.RunDialog(self)
         result = dialog.run_and_get()
         if result is None:
