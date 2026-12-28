@@ -40,6 +40,8 @@ jobs:
       # option applied before its children exist, a stale attribute name.
       - name: Build the window and shut it down again
         run: xvfb-run -a python3 tests/smoke_gui.py
+      - name: GUI smoke test, another machine through tanksmanager --serve
+        run: xvfb-run -a python3 tests/smoke_gui.py --remote
 
   lint:
     name: Syntax and packaging
