@@ -6,7 +6,7 @@ import time
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk, GLib  # noqa: E402
+from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
 
 from .. import APP_ID, APP_NAME
 from ..backend import actions
@@ -35,6 +35,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._last = None
         self._status_reset = 0
         self._fitted = False
+        self._selection_queued = False
         self._wayland = Gdk.Display.get_default().__class__.__name__.startswith("Wayland")
 
         self.set_default_size(*(cfg["window"] or [760, 560]))
@@ -268,26 +269,66 @@ class MainWindow(Gtk.ApplicationWindow):
         add_check(view, "Show _Kernel Times", "show_kernel_times",
                   lambda v: self.perf_tab.set_kernel_times(v))
         add_check(view, "CPU Column Counts _Each Core Separately",
-                  "cpu_per_core_scale", lambda _v: self.proc_tab.refilter())
+                  "cpu_per_core_scale", lambda _v: self._on_cpu_scale())
 
         help_menu = menu("_Help")
         add(help_menu, "_About Tanks Manager", lambda: dialogs.show_about(self))
         return bar
+
+    def _on_cpu_scale(self):
+        self.proc_tab.refilter()
+        self.apps_tab.update()
+        self.queue_selection_status()
 
     def _build_statusbar(self):
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         bar.get_style_context().add_class("statusbar")
         bar.set_border_width(4)
         self.status_left = Gtk.Label(label="Starting...", xalign=0.0)
+        self.status_left.set_ellipsize(Pango.EllipsizeMode.END)
         self.status_procs = Gtk.Label(label="", xalign=0.0)
         self.status_cpu = Gtk.Label(label="", xalign=0.0)
         self.status_mem = Gtk.Label(label="", xalign=0.0)
         bar.pack_start(self.status_left, True, True, 4)
+
+        # Only there while more than one row is selected.
+        self.status_selection = Gtk.Label(label="", xalign=0.0)
+        self.status_selection.set_tooltip_text(
+            "Combined usage of the selected rows. Memory that processes "
+            "share is counted in each of them.")
+        self.selection_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.selection_box.pack_start(
+            Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 6)
+        self.selection_box.pack_start(self.status_selection, False, False, 4)
+        self.selection_box.show_all()
+        self.selection_box.hide()
+        self.selection_box.set_no_show_all(True)
+        bar.pack_start(self.selection_box, False, False, 0)
         for widget in (self.status_procs, self.status_cpu, self.status_mem):
             bar.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL),
                            False, False, 6)
             bar.pack_start(widget, False, False, 4)
         return bar
+
+    def queue_selection_status(self):
+        """Selecting a range, or a refresh that drops rows, emits a burst of
+        changes; they are answered once, after the last of them."""
+        if not self._selection_queued:
+            self._selection_queued = True
+            GLib.idle_add(self._update_selection_status)
+
+    def _update_selection_status(self):
+        self._selection_queued = False
+        page = self.notebook.get_nth_page(self.notebook.get_current_page())
+        count = 0
+        if page is self.proc_tab or page is self.apps_tab:
+            count, cpu, rss = page.selection_usage()
+        if count > 1:
+            noun = "processes" if page is self.proc_tab else "windows"
+            self.status_selection.set_text(
+                f"{count} {noun} selected:  CPU {cpu:.1f}%  ·  RAM {bytes_h(rss)}")
+        self.selection_box.set_visible(count > 1)
+        return False
 
     # -- sampling -----------------------------------------------------------
     def _deliver(self, snapshot):
@@ -343,9 +384,11 @@ class MainWindow(Gtk.ApplicationWindow):
         # in front, so they are always fed.
         if page is not self.perf_tab:
             self.perf_tab.update(self._last.system)
+        self.queue_selection_status()
 
     def _on_switch_page(self, _notebook, _page, index):
         self.cfg["tab"] = index
+        self.queue_selection_status()
         GLib.idle_add(self._refresh_current_tab)
 
     def _on_speed(self, item, key):

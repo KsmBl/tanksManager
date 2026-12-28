@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import Gtk, GObject  # noqa: E402
 
 from .table import Column, KeyedTable
 from ..backend import icons, windows
+from ..backend.units import cpu_percent, kib
+from ..backend.usage import app_pids, total
 
 
 class ApplicationsTab(Gtk.Box):
@@ -18,6 +20,8 @@ class ApplicationsTab(Gtk.Box):
         self.icons = icons.index()
         self.backend = windows.detect()
         self._by_handle = {}
+        self._procs = {}         # pid -> ProcInfo of the last snapshot
+        self._members = {}       # window pid -> pids of that application
 
         self.info = Gtk.InfoBar()
         self.info.set_message_type(Gtk.MessageType.INFO)
@@ -32,12 +36,18 @@ class ApplicationsTab(Gtk.Box):
             Column("__icon", hidden=True, width=1),
             Column("Task", icon_col=0, width=340, expand=True),
             Column("Status", width=110),
+            Column("CPU", float, lambda v: cpu_percent(v) if v >= 0 else "",
+                   right=True, width=68),
+            Column("Memory", GObject.TYPE_UINT64, lambda v: kib(v) if v else "",
+                   right=True, width=116),
             Column("Workspace", width=110),
             Column("Application", width=150),
             Column("PID", int, str, right=True, width=70),
         ], sort=(1, False), multiple=True)
         self.table.set_border_width(6)
         self.table.connect_activate(self.switch_to)
+        self.table.view.get_selection().connect(
+            "changed", lambda *_: self.window.queue_selection_status())
         self.pack_start(self.table, True, True, 0)
 
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -57,13 +67,20 @@ class ApplicationsTab(Gtk.Box):
         self.pack_start(footer, False, False, 0)
 
     # -- data ---------------------------------------------------------------
-    def update(self, _snapshot=None):
+    def update(self, snapshot=None):
+        if snapshot is not None:
+            self._procs = {p.pid: p for p in snapshot.procs}
         if not self.backend.available:
             self.count.set_text("Window list unavailable in this session.")
             return
         wins = self.backend.list_windows()
         self._by_handle = {w.handle: w for w in wins}
+        self._members = app_pids(self._procs, {w.pid for w in wins})
+        per_core = self.window.cfg["cpu_per_core_scale"]
+        usage = {pid: total(self._procs, members, per_core)
+                 for pid, members in self._members.items()}
         rows = []
+        unknown = (-1.0, 0)      # no such process: shown blank, not as 0%
         for w in wins:
             if w.urgent:
                 status = "Needs attention"
@@ -75,7 +92,8 @@ class ApplicationsTab(Gtk.Box):
                 status = "Running"
             rows.append((w.handle, (
                 self.icons.icon_for(w.app_id or "", ""),
-                w.title, status, w.workspace or "-", w.app_id or "-", w.pid,
+                w.title, status, *usage.get(w.pid, unknown),
+                w.workspace or "-", w.app_id or "-", w.pid,
             )))
         self.table.sync(rows)
         self.count.set_text(f"{len(wins)} window{'' if len(wins) == 1 else 's'} open"
@@ -85,6 +103,16 @@ class ApplicationsTab(Gtk.Box):
     def _selected(self):
         return [self._by_handle[h] for h in self.table.selected_keys()
                 if h in self._by_handle]
+
+    def selection_usage(self):
+        """(windows selected, CPU, memory). Two windows of one application
+        share its processes, which are only counted once."""
+        selected = self._selected()
+        pids = set()
+        for w in selected:
+            pids |= self._members.get(w.pid, set())
+        return (len(selected),
+                *total(self._procs, pids, self.window.cfg["cpu_per_core_scale"]))
 
     def end_task(self):
         errors = []

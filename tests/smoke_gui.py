@@ -68,6 +68,48 @@ def main():
                     window.proc_tab.apply_visible_columns(
                         window.proc_tab.visible_columns() + [cid])
                 window.proc_tab.export_rows()
+
+                # Selecting several rows totals them in the status bar.
+                def pump():
+                    while Gtk.events_pending():
+                        Gtk.main_iteration()
+
+                window.notebook.set_current_page(1)
+                pump()
+                pids = list(window.proc_tab._rows)[:2]
+                assert len(pids) == 2, "too few processes to select"
+                window.proc_tab._select_pids(pids)
+                pump()
+                assert window.selection_box.get_visible(), "no selection total"
+                assert window.status_selection.get_text().startswith(
+                    "2 processes selected:")
+                window.proc_tab._select_pids(pids[:1])
+                pump()
+                assert not window.selection_box.get_visible()
+
+                # The Applications tab, with windows this machine need not have.
+                from tanksmanager.backend.windows import Backend, WindowInfo
+
+                class FakeBackend(Backend):
+                    available = True
+
+                    def list_windows(self):
+                        return [WindowInfo(str(i), f"Window {i}", os.getpid(),
+                                           "fake", "1", False, False, False)
+                                for i in range(2)]
+
+                apps = window.apps_tab
+                apps.backend = FakeBackend()
+                window.notebook.set_current_page(0)
+                pump()
+                apps.table.view.get_selection().select_all()
+                pump()
+                count, _cpu, rss = apps.selection_usage()
+                assert count == 2 and rss > 0
+                assert apps.table.selected_values(4) == [rss, rss], (
+                    "two windows of one process were counted twice")
+                assert window.status_selection.get_text().startswith(
+                    "2 windows selected:")
                 window.perf_tab.apply_options()
 
                 # Tank Mode: arm every graph, fire a round through one, and

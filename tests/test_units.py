@@ -3,7 +3,7 @@ numbers, and they follow the XP/7 original rather than SI convention."""
 
 import pytest
 
-from tanksmanager.backend.units import (bytes_h, bytes_pair, kib, nice_label,
+from tanksmanager.backend.units import (bytes_h, bytes_pair, cpu_percent, kib, nice_label,
                                         percent, rate)
 
 
@@ -43,6 +43,13 @@ def test_an_idle_rate_prints_nothing_rather_than_zero():
 def test_percent_has_a_space_before_the_sign():
     assert percent(42.4) == "42 %"
     assert percent(42.44, 1) == "42.4 %"
+
+
+def test_cpu_percent():
+    assert cpu_percent(0.0) == "0%"
+    assert cpu_percent(0.04) == "0%"
+    assert cpu_percent(12.34) == "12.3%"
+    assert cpu_percent(100.0) == "100.0%"
 
 
 @pytest.mark.parametrize("nice,expected", [

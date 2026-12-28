@@ -16,7 +16,8 @@ from gi.repository import Gtk, Gdk, GObject, GLib, Pango  # noqa: E402
 
 from ..backend import actions, icons
 from ..backend.units import (bytes_h, kib, rate, cpu_time, wallclock,
-                             nice_label, percent)
+                             nice_label, percent, cpu_percent)
+from ..backend.usage import total
 
 # --- model layout ---------------------------------------------------------
 (C_PID, C_ICON, C_NAME, C_USER, C_STATUS, C_CPU, C_RSS, C_VMS, C_SHARED,
@@ -38,8 +39,7 @@ STATUS_LABELS = {
 
 
 def _f_cpu(_c, cell, model, it, _d):
-    value = model.get_value(it, C_CPU)
-    cell.set_property("text", "" if value < 0.05 else f"{value:.1f}")
+    cell.set_property("text", cpu_percent(model.get_value(it, C_CPU)))
 
 
 def _f_gpu(_c, cell, model, it, _d):
@@ -93,7 +93,7 @@ COLUMNS = [
     ("name",    "Image Name",   C_NAME,    None,             False, True,  240),
     ("pid",     "PID",          C_PID,     _f_int(C_PID),    True,  True,   64),
     ("user",    "User Name",    C_USER,    None,             False, True,  110),
-    ("cpu",     "CPU",          C_CPU,     _f_cpu,           True,  True,   56),
+    ("cpu",     "CPU",          C_CPU,     _f_cpu,           True,  True,   68),
     ("mem",     "Memory",       C_RSS,     _f_kib(C_RSS),    True,  True,   96),
     ("status",  "Status",       C_STATUS,  _f_status,        False, True,   96),
     ("cputime", "CPU Time",     C_CPUTIME, _f_cputime,       True,  False,  84),
@@ -170,6 +170,8 @@ class ProcessTab(Gtk.Box):
         self.view.set_rubber_banding(True)
         self.view.set_fixed_height_mode(True)
         self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        self.view.get_selection().connect(
+            "changed", lambda *_: self.window.queue_selection_status())
         self.view.connect("button-press-event", self._on_button_press)
         self.view.connect("popup-menu", lambda *_: self._popup(None))
         self.view.connect("row-activated", lambda *_: self.show_properties())
@@ -519,6 +521,12 @@ class ProcessTab(Gtk.Box):
     def selected_procs(self):
         return [self._procs[pid] for pid in self.selected_pids() if pid in self._procs]
 
+    def selection_usage(self):
+        """(processes selected, CPU, memory) for the status bar."""
+        pids = [p.pid for p in self.selected_procs()]
+        return (len(pids),
+                *total(self._procs, pids, self.cfg["cpu_per_core_scale"]))
+
     def _select_pids(self, pids):
         if not pids:
             return
@@ -658,8 +666,7 @@ class ProcessTab(Gtk.Box):
         if cid == "user":
             return get(it, C_USER)
         if cid == "cpu":
-            value = get(it, C_CPU)
-            return "" if value < 0.05 else f"{value:.1f}"
+            return cpu_percent(get(it, C_CPU))
         if cid == "gpu":
             value = get(it, C_GPU)
             return "" if value < 0.05 else f"{value:.1f}"

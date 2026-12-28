@@ -8,7 +8,7 @@ from gi.repository import Gtk, GObject  # noqa: E402
 
 from .table import Column, KeyedTable
 from ..backend import users as users_backend
-from ..backend.units import bytes_h, wallclock
+from ..backend.units import bytes_h, cpu_percent, wallclock
 
 
 class UsersTab(Gtk.Box):
@@ -25,7 +25,7 @@ class UsersTab(Gtk.Box):
             Column("Type", width=90),
             Column("Logged on", GObject.TYPE_DOUBLE, wallclock, width=130),
             Column("Processes", int, str, right=True, width=90),
-            Column("CPU", GObject.TYPE_DOUBLE, lambda v: f"{v:.1f}",
+            Column("CPU", GObject.TYPE_DOUBLE, cpu_percent,
                    right=True, width=70),
             Column("Memory", GObject.TYPE_UINT64, bytes_h, right=True, width=100),
         ], sort=(8, True), multiple=False)

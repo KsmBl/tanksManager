@@ -93,7 +93,7 @@ pip install --user .        # after python-gobject is installed system-wide
 
 | Tab | What it shows |
 | --- | --- |
-| **Applications** | Open windows, with Switch To / End Task / New Task, plus Go To Process |
+| **Applications** | Open windows with the CPU and memory of the whole application (child processes included), Switch To / End Task / New Task, plus Go To Process |
 | **Processes** | Every process, live filter, optional process tree, priorities, signals, affinity, properties |
 | **Performance** | Windows 10 style card strip — CPU, Memory, one card per drive, per network adapter and per GPU — each with a live sparkline and its own detail pane |
 | **Users** | Who is logged in, what each user costs in CPU and memory, log off |
@@ -335,6 +335,7 @@ tanksmanager/
 │   ├── drives.py          per-physical-drive statistics
 │   ├── gpu.py             GPU utilisation (sysfs, DRM fdinfo, nvidia-smi)
 │   ├── services.py        systemd
+│   ├── usage.py           per-application and selection totals
 │   ├── users.py           logind sessions
 │   ├── windows.py         sway/i3, Hyprland, niri and wmctrl window lists
 │   ├── icons.py           .desktop -> icon theme lookups

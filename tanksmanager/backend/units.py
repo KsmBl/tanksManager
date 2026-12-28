@@ -56,6 +56,11 @@ def percent(v, digits=0) -> str:
     return f"{v:.{digits}f} %"
 
 
+def cpu_percent(v) -> str:
+    """A CPU column entry. 100% is every core busy, as on Windows."""
+    return "0%" if v < 0.05 else f"{v:.1f}%"
+
+
 def duration(seconds) -> str:
     seconds = int(max(0, seconds))
     d, rem = divmod(seconds, 86400)
