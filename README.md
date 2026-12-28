@@ -288,10 +288,10 @@ always themed; only the graph plates are deliberately retro.
 `View ▸ Update Speed` offers **Ultra**, High, Normal, Low and Paused —
 ten, two, one and a quarter samples a second, and nothing at all.
 
-Ultra reads every process ten times a second, which takes about a sixth of
-one core on a machine with 700 processes, drawing not included, and shrinks
-what a graph covers to under a minute. It is there for watching something short and sharp, not for
-leaving on.
+Ultra reads every process ten times a second, which takes about a tenth of one
+core on a machine with 700 processes, drawing not included, and shrinks what a
+graph covers to under a minute. It is there for watching something short and
+sharp, not for leaving on.
 
 Two things had to change to make it real:
 
@@ -299,7 +299,9 @@ Two things had to change to make it real:
   sensor and the walk of `/proc/*/fdinfo` the GPU needs where no driver
   counter exists cost more than everything else together, and neither moves
   meaningfully in a tenth of a second. So temperatures refresh every two
-  seconds and the GPU scan twice a second, never both on the same tick.
+  seconds and the GPU scan twice a second, never both on the same tick. Only
+  the CPU's own sensors are read, and only the descriptors that are a GPU;
+  a program that starts using one is noticed within three seconds.
 * **The worker waits out what is left of the interval**, not the whole of it.
   It used to sample and *then* wait the full period, so every speed ran slow:
   High was 1.80 Hz rather than 2, and Ultra managed 6.8 Hz rather than 10.
@@ -393,16 +395,16 @@ desktop entry and AppStream data.
 
 `python3 bench/compare.py` runs this version and the Python one it replaced in
 turns, at full speed and held to a quarter of one core. Medians on an
-i7-13850HX with 658 processes, while it was busy with other work:
+i7-13850HX with 807 processes, while it was busy with other work:
 
 | | Python | Rust | Python, slow | Rust, slow |
 | --- | ---: | ---: | ---: | ---: |
-| Window opens | 0.80 s | 0.41 s | 2.29 s | 1.17 s |
-| CPU time per sample | 139 ms | 27 ms | 211 ms | 36 ms |
-| Samples per second on Ultra (10) | 6.2 | 9.8 | 1.2 | 6.1 |
-| CPU with Processes open, of one core | 20 % | 11 % | 25 % (all it gets) | 11 % |
-| Memory of its own, window open | 52 MiB | 38 MiB | 43 MiB | 28 MiB |
-| Memory, `--serve` | 35 MiB | 8 MiB | 35 MiB | 8 MiB |
+| Window opens | 0.97 s | 0.60 s | 2.56 s | 1.50 s |
+| CPU time per sample | 81 ms | 14 ms | 268 ms | 15 ms |
+| Samples per second on Ultra (10) | 8.0 | 10.0 | 0.9 | 9.5 |
+| CPU with Processes open, of one core | 24 % | 7 % | 24 % | 7 % |
+| Memory of its own, window open | 54 MiB | 41 MiB | 52 MiB | 34 MiB |
+| Memory, `--serve` | 37 MiB | 9 MiB | 36 MiB | 8 MiB |
 
 Most of what a window needs is GTK, which both versions share.
 

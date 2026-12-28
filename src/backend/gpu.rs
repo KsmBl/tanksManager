@@ -11,11 +11,12 @@
 //! which on a desktop is the interesting ones.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::model::GpuInfo;
 use super::util::{
-    self, exists, list_dir, read_int, read_or_empty, real_basename, title_case, which,
+    self, exists, list_dir, read_int, read_or_empty, real_basename, title_case, which, ProcReader,
 };
 
 /// Windows names the engines 3D / Copy / Video Decode / Video Encode; the
@@ -54,6 +55,10 @@ const ENGINE_ORDER: &[&str] = &[
     "JPEG",
     "Optical Flow",
 ];
+
+/// How often to look for programs that have started using a GPU. Those known
+/// are read every time.
+const WALK_INTERVAL: Duration = Duration::from_secs(3);
 
 const NVIDIA_FIELDS: &str = "pci.bus_id,utilization.gpu,memory.used,memory.total,clocks.sm,\
                              temperature.gpu,utilization.encoder,utilization.decoder,\
@@ -202,78 +207,99 @@ struct Device {
 
 type Scan = (HashMap<String, Device>, HashMap<i32, Engines>);
 
-/// Walk /proc/*/fdinfo once and total the DRM engine counters, per device and
+/// /dev/dri/card0, /dev/dri/renderD128. By name only: seen from outside a
+/// container the directory may be another.
+fn is_drm_node(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.as_encoded_bytes());
+    name.is_some_and(|n| n.starts_with(b"renderD") || n.starts_with(b"card"))
+}
+
+/// Every open descriptor of a graphics device, as (pid, descriptor).
+///
+/// This asks about every descriptor of every process, and few of them are a
+/// GPU. Where one leads is a single question to the kernel; opening and
+/// reading its fdinfo to find out would be half a dozen.
+fn find_nodes(proc_root: &str) -> Vec<(i32, String)> {
+    let mut nodes = Vec::new();
+    for name in list_dir(proc_root) {
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(format!("{proc_root}/{pid}/fd")) else {
+            continue; // gone, or not ours to look at
+        };
+        for entry in entries.flatten() {
+            if std::fs::read_link(entry.path()).is_ok_and(|to| is_drm_node(&to)) {
+                nodes.push((pid, entry.file_name().to_string_lossy().into_owned()));
+            }
+        }
+    }
+    nodes
+}
+
+/// Read the fdinfo of these descriptors and total the DRM engine counters, per device and
 /// per process.
 ///
 /// Several descriptors can share one drm-client-id and each reports the same
 /// running totals, so clients are de-duplicated before summing. A client
 /// inherited across a fork goes to whichever process is reached first, which
 /// is the only attribution the kernel makes available.
-fn scan_fdinfo(proc_root: &str) -> Scan {
+fn scan_fdinfo(proc_root: &str, nodes: &[(i32, String)]) -> Scan {
     let (mut per_dev, mut per_pid) = Scan::default();
     let mut seen = HashSet::new();
-    for name in list_dir(proc_root) {
-        let Ok(pid) = name.parse::<i32>() else {
+    let mut reader = ProcReader::default();
+    for (pid, fd) in nodes {
+        let path = format!("{proc_root}/{pid}/fdinfo/{fd}");
+        let Ok(blob) = reader.read(&path) else {
             continue;
         };
-        let dir = format!("{proc_root}/{pid}/fdinfo");
-        // Unsorted and unnamed on purpose: this runs over every descriptor of
-        // every process, twice a second.
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue; // gone, or not ours to look at
+        if !blob.windows(10).any(|w| w == b"drm-engine") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(blob);
+        let (mut pdev, mut client) = ("", "");
+        let mut engines = Engines::new();
+        let mut capacity = Vec::new();
+        let (mut total, mut resident) = (0, 0);
+        for (key, value) in text.lines().filter_map(|l| l.split_once(':')) {
+            let value = value.trim();
+            if key == "drm-pdev" {
+                pdev = value;
+            } else if key == "drm-client-id" {
+                client = value;
+            } else if let Some(engine) = key.strip_prefix("drm-engine-capacity-") {
+                capacity.extend(value.parse::<u64>().map(|n| (engine.to_string(), n)));
+            } else if let Some(engine) = key.strip_prefix("drm-engine-") {
+                let ns = value.split_whitespace().next().unwrap_or("");
+                engines.extend(ns.parse::<u64>().map(|n| (engine.to_string(), n)));
+            } else if key.starts_with("drm-total-") {
+                total += fdinfo_bytes(value);
+            } else if key.starts_with("drm-resident-") || key.starts_with("drm-memory-") {
+                resident += fdinfo_bytes(value);
+            }
+        }
+        if pdev.is_empty() || engines.is_empty() {
+            continue;
+        }
+        let ident = if client.is_empty() {
+            path.clone()
+        } else {
+            client.to_string()
         };
-        for entry in entries.flatten() {
-            let Ok(blob) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            if !blob.windows(10).any(|w| w == b"drm-engine") {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&blob);
-            let (mut pdev, mut client) = ("", "");
-            let mut engines = Engines::new();
-            let mut capacity = Vec::new();
-            let (mut total, mut resident) = (0, 0);
-            for (key, value) in text.lines().filter_map(|l| l.split_once(':')) {
-                let value = value.trim();
-                if key == "drm-pdev" {
-                    pdev = value;
-                } else if key == "drm-client-id" {
-                    client = value;
-                } else if let Some(engine) = key.strip_prefix("drm-engine-capacity-") {
-                    capacity.extend(value.parse::<u64>().map(|n| (engine.to_string(), n)));
-                } else if let Some(engine) = key.strip_prefix("drm-engine-") {
-                    let ns = value.split_whitespace().next().unwrap_or("");
-                    engines.extend(ns.parse::<u64>().map(|n| (engine.to_string(), n)));
-                } else if key.starts_with("drm-total-") {
-                    total += fdinfo_bytes(value);
-                } else if key.starts_with("drm-resident-") || key.starts_with("drm-memory-") {
-                    resident += fdinfo_bytes(value);
-                }
-            }
-            if pdev.is_empty() || engines.is_empty() {
-                continue;
-            }
-            let ident = if client.is_empty() {
-                entry.path().to_string_lossy().into_owned()
-            } else {
-                client.to_string()
-            };
-            if !seen.insert((pdev.to_string(), ident)) {
-                continue;
-            }
-            let device: &mut Device = per_dev.entry(pdev.to_string()).or_default();
-            device.clients += 1;
-            device.mem += if total > 0 { total } else { resident };
-            for (engine, n) in capacity {
-                let known = device.capacity.entry(engine).or_insert(1);
-                *known = n.max(*known);
-            }
-            let mine: &mut Engines = per_pid.entry(pid).or_default();
-            for (engine, ns) in engines {
-                *device.engines.entry(engine.clone()).or_default() += ns;
-                *mine.entry(engine).or_default() += ns;
-            }
+        if !seen.insert((pdev.to_string(), ident)) {
+            continue;
+        }
+        let device: &mut Device = per_dev.entry(pdev.to_string()).or_default();
+        device.clients += 1;
+        device.mem += if total > 0 { total } else { resident };
+        for (engine, n) in capacity {
+            let known = device.capacity.entry(engine).or_insert(1);
+            *known = n.max(*known);
+        }
+        let mine: &mut Engines = per_pid.entry(*pid).or_default();
+        for (engine, ns) in engines {
+            *device.engines.entry(engine.clone()).or_default() += ns;
+            *mine.entry(engine).or_default() += ns;
         }
     }
     (per_dev, per_pid)
@@ -319,6 +345,9 @@ pub struct GpuSampler {
     prev: HashMap<String, Engines>,
     prev_proc: HashMap<i32, Engines>,
     prev_at: Instant,
+    /// The descriptors that are a GPU, and when they were last looked for.
+    nodes: Vec<(i32, String)>,
+    nodes_at: Option<Instant>,
     nvidia: Option<String>,
     names: HashMap<(String, String), String>,
     /// VRAM size per device, kept while it sleeps.
@@ -342,6 +371,8 @@ impl GpuSampler {
             prev: HashMap::new(),
             prev_proc: HashMap::new(),
             prev_at: Instant::now(),
+            nodes: Vec::new(),
+            nodes_at: None,
             nvidia: which("nvidia-smi").map(|p| p.to_string_lossy().into_owned()),
             names: HashMap::new(),
             mem_total: HashMap::new(),
@@ -418,7 +449,11 @@ impl GpuSampler {
                 .any(|c| !c.asleep && (c.driver == "nvidia") == nvidia)
         };
         let (fdinfo, per_pid) = if awake(false) || per_process {
-            scan_fdinfo("/proc")
+            if self.nodes_at.is_none_or(|at| now - at >= WALK_INTERVAL) {
+                self.nodes_at = Some(now);
+                self.nodes = find_nodes("/proc");
+            }
+            scan_fdinfo("/proc", &self.nodes)
         } else {
             Scan::default()
         };
@@ -577,6 +612,7 @@ mod tests {
     use crate::backend::testing::Tree;
 
     fn client(tree: &Tree, pid: i32, fd: i32, id: i32, gfx: u64, compute: u64) {
+        tree.link(&format!("{pid}/fd/{fd}"), "/dev/dri/renderD128");
         tree.write(
             &format!("{pid}/fdinfo/{fd}"),
             &format!(
@@ -597,11 +633,16 @@ mod tests {
         client(&tree, 100, 3, 7, 5, 1);
         client(&tree, 100, 4, 7, 5, 1); // the same client through another fd
         client(&tree, 200, 3, 8, 7, 0);
+        tree.link("300/fd/3", "/dev/dri/card0");
         tree.write("300/fdinfo/3", "pos:\t0\nflags:\t02\n");
+        // Never looked into: it leads somewhere else.
+        client(&tree, 500, 3, 10, 50, 50);
+        std::fs::remove_file(tree.path("500/fd/3")).unwrap();
+        tree.link("500/fd/3", "/tmp/notes");
         client(&tree, 400, 3, 9, 1, 1);
         std::fs::rename(tree.path("400"), tree.path("self")).unwrap();
 
-        let (dev, pid) = scan_fdinfo(&tree.path(""));
+        let (dev, pid) = scan_fdinfo(&tree.path(""), &find_nodes(&tree.path("")));
         let card = &dev["0000:03:00.0"];
         assert_eq!(card.engines, engines(&[("gfx", 12), ("compute", 1)]));
         assert_eq!((card.clients, card.mem), (2, 8192));
@@ -612,13 +653,14 @@ mod tests {
     #[test]
     fn capacity_is_not_an_engine_and_memory_has_units() {
         let tree = Tree::new();
+        tree.link("100/fd/3", "/dev/dri/card1");
         tree.write(
             "100/fdinfo/3",
             "drm-pdev:\t0000:00:02.0\ndrm-client-id:\t1\ndrm-total-system0:\t13752 KiB\n\
              drm-resident-system0:\t0\ndrm-engine-render:\t100 ns\ndrm-engine-video:\t0 ns\n\
              drm-engine-capacity-video:\t2\n",
         );
-        let (dev, _) = scan_fdinfo(&tree.path(""));
+        let (dev, _) = scan_fdinfo(&tree.path(""), &find_nodes(&tree.path("")));
         let card = &dev["0000:00:02.0"];
         assert_eq!(card.engines, engines(&[("render", 100), ("video", 0)]));
         assert_eq!(card.capacity["video"], 2);

@@ -18,6 +18,7 @@ use super::graph::{
 use crate::backend::cpufeatures;
 use crate::backend::gpu::engine_sort_key;
 use crate::backend::model::{ratio, GpuInfo, MemoryHardware, SwapDev, SystemSnapshot};
+use crate::backend::system::CPU_SENSORS;
 use crate::backend::units::{bits_rate, bytes_h, bytes_n, duration, grouped, rate_or_zero as rate};
 
 /// Swap on a drive, swap in zram.
@@ -394,8 +395,7 @@ fn features(flags: &[String]) -> gtk::Frame {
 }
 
 fn temperature(s: &SystemSnapshot) -> String {
-    let preferred = ["coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"];
-    preferred
+    CPU_SENSORS
         .iter()
         .filter_map(|name| s.temps.iter().find(|(chip, _)| chip == name))
         .chain(&s.temps)

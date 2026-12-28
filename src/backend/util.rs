@@ -17,6 +17,36 @@ pub fn read_or_empty(path: &str) -> String {
     read(path).unwrap_or_default()
 }
 
+/// Reads the small files of /proc into one buffer that is kept.
+///
+/// `std::fs::read` asks for the size, which is always 0 there, probes with a
+/// short read and reads on until nothing comes: five system calls or so per
+/// file. With thousands of files a second most of the time went there. These
+/// files come whole, so an answer shorter than the buffer is all there is.
+pub struct ProcReader(Vec<u8>);
+
+impl Default for ProcReader {
+    fn default() -> Self {
+        ProcReader(vec![0; 4096])
+    }
+}
+
+impl ProcReader {
+    pub fn read(&mut self, path: &str) -> std::io::Result<&[u8]> {
+        let mut file = std::fs::File::open(path)?;
+        let mut len = 0;
+        loop {
+            let room = self.0.len() - len;
+            let got = file.read(&mut self.0[len..])?;
+            len += got;
+            if got < room {
+                return Ok(&self.0[..len]);
+            }
+            self.0.resize(self.0.len() * 2, 0);
+        }
+    }
+}
+
 /// The first whitespace-separated token as a number.
 pub fn read_int(path: &str) -> Option<i64> {
     read(path)?.split_whitespace().next()?.parse().ok()
@@ -128,4 +158,21 @@ pub fn title_case(text: &str) -> String {
         start = !c.is_alphabetic();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::testing::Tree;
+
+    #[test]
+    fn the_reader_grows_and_forgets_the_file_before() {
+        let tree = Tree::new();
+        let mut reader = ProcReader::default();
+        for len in [0, 4095, 4096, 4097, 20000, 3] {
+            let path = tree.write("file", &"x".repeat(len));
+            assert_eq!(reader.read(&path).unwrap().len(), len);
+        }
+        assert!(reader.read(&tree.path("none")).is_err());
+    }
 }

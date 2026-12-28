@@ -1,7 +1,8 @@
 //! Logged-on users, plus per-user resource totals (the Users tab).
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -26,6 +27,9 @@ pub struct Totals {
     pub rss: u64,
 }
 
+/// How long an answer of loginctl's is good for while nobody logs on or off.
+const SESSIONS_KEEP: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Login {
     name: String,
@@ -34,6 +38,7 @@ struct Login {
     started: f64,
 }
 
+#[derive(Clone)]
 struct Session {
     id: String,
     user: String,
@@ -101,6 +106,25 @@ fn sessions() -> Vec<Session> {
         .unwrap_or_default()
 }
 
+/// The sessions behind these logins. Starting loginctl costs more than all
+/// else on this tab, so it is only asked when its answer can be a new one.
+fn sessions_of(logins: &[Login]) -> Vec<Session> {
+    type Answer = (Instant, Vec<Login>, Vec<Session>);
+    static LAST: Mutex<Option<Answer>> = Mutex::new(None);
+    if logins.is_empty() {
+        return Vec::new();
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, of, sessions)) = &*last {
+        if of == logins && at.elapsed() < SESSIONS_KEEP {
+            return sessions.clone();
+        }
+    }
+    let sessions = sessions();
+    *last = Some((Instant::now(), logins.to_vec(), sessions.clone()));
+    sessions
+}
+
 fn combine(
     logins: Vec<Login>,
     sessions: &[Session],
@@ -141,7 +165,9 @@ fn combine(
 
 /// Asks loginctl, so not for the main loop.
 pub fn list_users(by_user: BTreeMap<String, Totals>) -> Vec<UserInfo> {
-    combine(logins(), &sessions(), by_user)
+    let logins = logins();
+    let sessions = sessions_of(&logins);
+    combine(logins, &sessions, by_user)
 }
 
 pub fn logoff(session_id: &str) -> Errors {

@@ -100,10 +100,15 @@ fn act(op: &str, args: &Value) -> Result<Value, String> {
 /// Serve until stdin closes, which is how the window says goodbye.
 pub fn serve() -> i32 {
     fn send(message: &impl Serialize) {
+        // Whole lines: written piece by piece, a snapshot takes hundreds of
+        // small writes.
         let mut out = std::io::stdout().lock();
-        let sent = serde_json::to_writer(&mut out, message)
+        let sent = serde_json::to_vec(message)
             .map_err(std::io::Error::from)
-            .and_then(|()| out.write_all(b"\n"))
+            .and_then(|mut line| {
+                line.push(b'\n');
+                out.write_all(&line)
+            })
             .and_then(|()| out.flush());
         if sent.is_err() {
             std::process::exit(0); // the window went away

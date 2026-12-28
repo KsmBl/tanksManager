@@ -244,8 +244,29 @@ fn cpu_model() -> String {
         .unwrap_or_else(|| "CPU".into())
 }
 
-/// Every hwmon temperature by chip, thermal zones where there is no hwmon.
-fn read_temps() -> Pairs<Vec<(String, f64)>> {
+/// The chips that know the CPU's temperature, best first.
+pub const CPU_SENSORS: [&str; 5] = ["coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"];
+
+/// Temperatures by chip: those of the CPU, or everything there is where no
+/// known chip has them, from the thermal zones if there is no hwmon.
+///
+/// Only the CPU's are shown, and others can be dear: some laptops answer for
+/// every sensor by running firmware, milliseconds at a time.
+fn read_temps(root: &str) -> Pairs<Vec<(String, f64)>> {
+    let chips: Vec<(String, String)> = list_dir(root)
+        .iter()
+        .map(|entry| format!("{root}/{entry}"))
+        .map(|base| (read_or_empty(&format!("{base}/name")), base))
+        .collect();
+    CPU_SENSORS
+        .iter()
+        .map(|wanted| read_chips(chips.iter().filter(|(chip, _)| chip == wanted)))
+        .chain(std::iter::once_with(|| read_chips(chips.iter())))
+        .find(|found| !found.is_empty())
+        .unwrap_or_else(read_zones)
+}
+
+fn read_chips<'a>(chips: impl Iterator<Item = &'a (String, String)>) -> Pairs<Vec<(String, f64)>> {
     let mut out: Pairs<Vec<(String, f64)>> = Vec::new();
     let mut add = |chip: String, label: String, value: f64| {
         let label = if label.is_empty() {
@@ -258,11 +279,8 @@ fn read_temps() -> Pairs<Vec<(String, f64)>> {
             None => out.push((chip, vec![(label, value)])),
         }
     };
-    let root = "/sys/class/hwmon";
-    for entry in list_dir(root) {
-        let base = format!("{root}/{entry}");
-        let chip = read_or_empty(&format!("{base}/name"));
-        for file in list_dir(&base) {
+    for (chip, base) in chips {
+        for file in list_dir(base) {
             let Some(sensor) = file
                 .strip_suffix("_input")
                 .filter(|s| s.starts_with("temp"))
@@ -275,19 +293,19 @@ fn read_temps() -> Pairs<Vec<(String, f64)>> {
             }
         }
     }
-    if out.is_empty() {
-        let root = "/sys/class/thermal";
-        let mut add = |chip: String, value: f64| out.push((chip.clone(), vec![(chip, value)]));
-        for zone in list_dir(root) {
-            if let Some(value) = read_int(&format!("{root}/{zone}/temp")) {
-                add(
-                    read_or_empty(&format!("{root}/{zone}/type")),
-                    value as f64 / 1000.0,
-                );
-            }
-        }
-    }
     out
+}
+
+fn read_zones() -> Pairs<Vec<(String, f64)>> {
+    let root = "/sys/class/thermal";
+    list_dir(root)
+        .iter()
+        .filter_map(|zone| {
+            let value = read_int(&format!("{root}/{zone}/temp"))? as f64 / 1000.0;
+            let chip = read_or_empty(&format!("{root}/{zone}/type"));
+            Some((chip.clone(), vec![(chip, value)]))
+        })
+        .collect()
 }
 
 /// Interface -> (received, sent) bytes.
@@ -438,7 +456,7 @@ impl SystemSampler {
 
         if temps_due {
             self.temps_at = ts;
-            self.temps = read_temps();
+            self.temps = read_temps("/sys/class/hwmon");
         }
         let disk = disk_counters();
         let (mut disk_read, mut disk_write) = (0, 0);
@@ -682,6 +700,24 @@ mod tests {
         let (busy, kernel) = cpu_usage(&before, &after);
         assert_eq!(busy, [50.0, 0.0]);
         assert_eq!(kernel, [20.0, 0.0]);
+    }
+
+    #[test]
+    fn only_the_sensors_of_the_cpu_are_read_where_it_has_any() {
+        let tree = Tree::new();
+        tree.write("hwmon0/name", "nvme\n");
+        tree.write("hwmon0/temp1_input", "40000\n");
+        let chips = |tree: &Tree| -> Vec<String> {
+            let temps = read_temps(&tree.path(""));
+            temps.into_iter().map(|(chip, _)| chip).collect()
+        };
+        assert_eq!(chips(&tree), ["nvme"]);
+        tree.write("hwmon1/name", "k10temp\n"); // there, but says nothing
+        assert_eq!(chips(&tree), ["nvme"]);
+        tree.write("hwmon1/temp1_input", "61500\n");
+        tree.write("hwmon1/temp1_label", "Tctl\n");
+        let temps = read_temps(&tree.path(""));
+        assert_eq!(temps, [("k10temp".into(), vec![("Tctl".into(), 61.5)])]);
     }
 
     #[test]

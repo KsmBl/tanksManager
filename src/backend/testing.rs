@@ -36,6 +36,13 @@ impl Tree {
         fs::write(&path, text).unwrap();
         path.to_string_lossy().into_owned()
     }
+
+    /// A symbolic link; what it leads to need not exist.
+    pub fn link(&self, relative: &str, to: &str) {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, path).unwrap();
+    }
 }
 
 impl Drop for Tree {

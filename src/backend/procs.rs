@@ -5,7 +5,7 @@ use std::ffi::CStr;
 use std::time::Instant;
 
 use super::model::ProcInfo;
-use super::util::{basename, list_dir};
+use super::util::{basename, list_dir, ProcReader};
 
 /// The fields of /proc/PID/stat this program uses.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -20,16 +20,23 @@ pub struct Stat {
     pub threads: i32,
     /// Clock ticks after boot. With the pid it identifies a process.
     pub start: u64,
+    /// Bytes of address space, and pages of it in memory.
+    pub vsize: u64,
+    pub rss: u64,
 }
 
 pub fn parse_stat(text: &str) -> Option<Stat> {
     // The name is in brackets and may itself contain brackets and spaces.
     let (open, close) = (text.find('(')?, text.rfind(')')?);
-    let rest: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
-    let num = |i: usize| rest.get(i).and_then(|v| v.parse::<i64>().ok());
+    let mut rest = [""; 22];
+    let fields = text.get(close + 1..)?.split_ascii_whitespace();
+    for (slot, field) in rest.iter_mut().zip(fields) {
+        *slot = field;
+    }
+    let num = |i: usize| rest[i].parse::<i64>().ok();
     Some(Stat {
         comm: text.get(open + 1..close)?.to_string(),
-        state: rest.first()?.chars().next()?,
+        state: rest[0].chars().next()?,
         ppid: num(1)? as i32,
         tty: num(4)? as u64,
         utime: num(11)? as u64,
@@ -37,6 +44,8 @@ pub fn parse_stat(text: &str) -> Option<Stat> {
         nice: num(16)? as i32,
         threads: num(17)? as i32,
         start: num(19)? as u64,
+        vsize: rest[20].parse().unwrap_or(0),
+        rss: rest[21].parse().unwrap_or(0),
     })
 }
 
@@ -106,8 +115,8 @@ pub fn pids() -> Vec<i32> {
 /// The arguments, NUL separated in /proc. A process that overwrote its title
 /// leaves one string with spaces in it instead.
 pub fn cmdline(pid: i32) -> std::io::Result<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline"))?;
-    let text = String::from_utf8_lossy(&bytes);
+    let mut reader = ProcReader::default();
+    let text = String::from_utf8_lossy(reader.read(&format!("/proc/{pid}/cmdline"))?);
     let sep = if text.ends_with('\0') { '\0' } else { ' ' };
     let text = text.strip_suffix(sep).unwrap_or(&text);
     if text.is_empty() {
@@ -138,8 +147,9 @@ pub fn full_name(comm: &str, args: &[String]) -> String {
 
 /// The real user id.
 pub fn uid(pid: i32) -> Option<u32> {
-    let bytes = std::fs::read(format!("/proc/{pid}/status")).ok()?;
-    String::from_utf8_lossy(&bytes).lines().find_map(|l| {
+    let mut reader = ProcReader::default();
+    let bytes = reader.read(&format!("/proc/{pid}/status")).ok()?;
+    String::from_utf8_lossy(bytes).lines().find_map(|l| {
         l.strip_prefix("Uid:")?
             .split_whitespace()
             .next()?
@@ -204,7 +214,9 @@ impl Terminals {
 /// than the parent PID does. The v2 line wins; the v1 name=systemd controller
 /// is the fallback.
 pub fn cgroup_unit(pid: i32, proc_root: &str) -> String {
-    let text = std::fs::read_to_string(format!("{proc_root}/{pid}/cgroup")).unwrap_or_default();
+    let mut reader = ProcReader::default();
+    let text = reader.read(&format!("{proc_root}/{pid}/cgroup"));
+    let text = String::from_utf8_lossy(text.unwrap_or_default());
     let mut path = "";
     for line in text.lines() {
         let mut parts = line.splitn(3, ':');
@@ -241,13 +253,20 @@ struct Known {
     terminal: String,
     unit: String,
     is_own: bool,
+    /// `vsize` and `rss` of the stat that went with `memory`.
+    size: Option<(u64, u64)>,
+    /// Virtual, resident and shared bytes.
+    memory: (u64, u64, u64),
     /// CPU ticks and when they were read, for the next delta.
     ticks: u64,
     at: Instant,
     io: Option<(u64, u64)>,
+    /// Another user's: the kernel said no once and would every time.
+    io_denied: bool,
 }
 
 pub struct ProcessSampler {
+    reader: ProcReader,
     known: HashMap<i32, Known>,
     users: HashMap<u32, String>,
     terminals: Terminals,
@@ -264,8 +283,7 @@ impl Default for ProcessSampler {
     }
 }
 
-fn io_bytes(pid: i32) -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+fn parse_io(text: &str) -> Option<(u64, u64)> {
     let field = |name: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(name)?.trim().parse::<u64>().ok())
@@ -276,6 +294,7 @@ fn io_bytes(pid: i32) -> Option<(u64, u64)> {
 impl ProcessSampler {
     pub fn new() -> Self {
         ProcessSampler {
+            reader: ProcReader::default(),
             known: HashMap::new(),
             users: HashMap::new(),
             terminals: Terminals::default(),
@@ -307,12 +326,16 @@ impl ProcessSampler {
             is_own: uid == self.own,
             ticks: stat.utime + stat.stime,
             at: now,
+            size: None,
+            memory: (0, 0, 0),
             io: None,
+            io_denied: false,
         })
     }
 
     fn one(&mut self, pid: i32, interval: f64) -> Option<ProcInfo> {
-        let stat = read_stat(pid)?;
+        let stat = self.reader.read(&format!("/proc/{pid}/stat")).ok()?;
+        let stat = parse_stat(&String::from_utf8_lossy(stat))?;
         let now = Instant::now();
         // A different start time is a reused pid; a different name is an
         // exec, after which nothing that was known still holds.
@@ -324,14 +347,26 @@ impl ProcessSampler {
             }
             self.known.insert(pid, fresh);
         }
-        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-        let mut pages = statm
-            .split_whitespace()
-            .map(|v| v.parse::<u64>().unwrap_or(0) * self.page);
-        let (vms, rss, shared) = (pages.next()?, pages.next()?, pages.next()?);
-        let io = io_bytes(pid);
-
         let known = self.known.get_mut(&pid)?;
+        // Most processes sit still from one sample to the next, and what is
+        // shared does not move while the total stands.
+        if known.size != Some((stat.vsize, stat.rss)) {
+            let statm = self.reader.read(&format!("/proc/{pid}/statm")).ok()?;
+            let mut pages = std::str::from_utf8(statm)
+                .ok()?
+                .split_ascii_whitespace()
+                .map(|v| v.parse::<u64>().unwrap_or(0) * self.page);
+            known.memory = (pages.next()?, pages.next()?, pages.next()?);
+            known.size = Some((stat.vsize, stat.rss));
+        }
+        let (vms, rss, shared) = known.memory;
+        let mut io = None;
+        if !known.io_denied {
+            match self.reader.read(&format!("/proc/{pid}/io")) {
+                Ok(text) => io = std::str::from_utf8(text).ok().and_then(parse_io),
+                Err(e) => known.io_denied = e.kind() == std::io::ErrorKind::PermissionDenied,
+            }
+        }
         let ticks = stat.utime + stat.stime;
         let elapsed = now.duration_since(known.at).as_secs_f64();
         let cpu_raw = if elapsed > 0.0 {
